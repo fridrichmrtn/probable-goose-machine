@@ -542,7 +542,7 @@ async def plan_growth(
                         schema=_GrowthList,
                         model="reasoning",
                         temperature=0.0,
-                        max_tokens=1536,
+                        max_tokens=8192,  # the backup model's reasoning counts too
                     )
                 except Exception as exc:
                     if pool:

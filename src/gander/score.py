@@ -152,7 +152,7 @@ async def score_profile(redacted: RedactedCV, profile: Profile) -> Score | Stage
                     model="reasoning",
                     temperature=0.0,
                     max_retries=_SCORE_LLM_MAX_RETRIES,
-                    max_tokens=1024,
+                    max_tokens=4096,  # the backup model's reasoning counts too
                 )
             except Exception as exc:
                 emit(

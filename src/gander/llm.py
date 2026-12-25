@@ -35,14 +35,21 @@ def _strip_think(text: str) -> str:
     return _strip_json_fence(text)
 
 
-def _openrouter_extra_body() -> dict[str, Any]:
-    # OpenRouter routes Claude 4.x with hybrid reasoning enabled by default; the
-    # OpenAI-compat shim then leaves message.content empty and counts every output
-    # token as thinking, which breaks JSON-mode callers. Disable reasoning unless
-    # explicitly opted in (e.g. for DeepSeek-R1 or OpenAI o-series).
-    if os.environ.get("OPENROUTER_REASONING") == "1":
-        return {}
-    return {"reasoning": {"enabled": False}}
+# OpenRouter rejects a request that switches reasoning off for these models.
+_REASONING_REQUIRED = frozenset({"mistralai/mistral-5-flash"})
+
+
+def _openrouter_extra_body(model: str) -> dict[str, Any]:
+    # CV text goes only to hosts on OpenRouter's zero-retention list. Google's hosts
+    # are on it but may keep prompts flagged for abuse (OpenRouter "safety retention").
+    body: dict[str, Any] = {"provider": {"zdr": True}}
+    # Reasoning stays off for speed and cost, and because some models then leave
+    # message.content empty, which breaks JSON-mode callers. OPENROUTER_REASONING=1
+    # leaves every model on its own default.
+    if os.environ.get("OPENROUTER_REASONING") != "1":
+        required = model in _REASONING_REQUIRED
+        body["reasoning"] = {"effort": "low"} if required else {"enabled": False}
+    return body
 
 
 def _usage_tokens(usage: Any) -> tuple[int, int]:
@@ -102,39 +109,30 @@ class _OpenRouterRoute:
 
 
 # Re-verify on OpenRouter catalog change; slugs drift faster than SDK APIs.
-# `reasoning` is the growth-stage slot; Flash-Lite hit its capability boundary on
-# adversarial CZ fixtures (PRD §4.4 anchor-verified actions), so this slot keeps
-# full Flash as primary. The cheap/extract/vision slots default to Flash-Lite.
+# `reasoning` runs score, salary and growth. Its models must not appear as another
+# slot's primary: `cheap` judges salary confidence, which must not be the model that
+# produced the number (PRD §4.3).
 #
-# Slug pinning (P1.4 → re-pinned 2026-06-12): OpenRouter publishes no dated
-# snapshot for the Gemini flash family (no `...-MM-YYYY` id), so the bare slug is
-# the only id the API accepts. The 2.5 family was DELISTED from the live catalog
-# (verified against https://openrouter.ai/api/v1/models): both 2.5 ids 404, so
-# the prior routes had primary AND fallback failing together. Re-pinned to the
-# current generation — `google/gemini-3.5-flash` (reasoning) / `-3.1-flash-lite`
-# (cheap/extract/vision), each falling back to its sibling tier. We pin explicit
-# generation ids (not the `~google/gemini-flash-latest` auto-track alias) to keep
-# the eval baseline reproducible — a silently-rotating model would drift scores
-# and cost under us. The `live`-marked test_configured_slugs_present_in_catalog
-# guard fails CI if any configured primary stops resolving, so this can't rot
-# silently again.
+# Explicit ids only, never the `~.../...-latest` aliases: a silently rotating model
+# would drift scores and cost. The `live`-marked test_configured_slugs_present_in_catalog
+# guard fails CI if any configured id stops resolving.
 _OPENROUTER_SLOTS: tuple[LogicalModel, ...] = ("reasoning", "cheap", "extract", "vision")
 _OPENROUTER_ROUTES: dict[LogicalModel, _OpenRouterRoute] = {
     "reasoning": _OpenRouterRoute(
-        primary="google/gemini-3.5-flash",
-        fallbacks=("google/gemini-3.1-flash-lite",),
+        primary="deepseek/deepseek-v4.1-flash-1214",
+        fallbacks=("mistralai/mistral-5-flash",),
     ),
     "cheap": _OpenRouterRoute(
         primary="google/gemini-3.1-flash-lite",
-        fallbacks=("google/gemini-3.5-flash",),
+        fallbacks=("deepseek/deepseek-v4.1-flash-1214",),
     ),
     "extract": _OpenRouterRoute(
         primary="google/gemini-3.1-flash-lite",
-        fallbacks=("google/gemini-3.5-flash",),
+        fallbacks=("deepseek/deepseek-v4.1-flash-1214",),
     ),
     "vision": _OpenRouterRoute(
         primary="google/gemini-3.1-flash-lite",
-        fallbacks=("google/gemini-3.5-flash",),
+        fallbacks=("deepseek/deepseek-v4.1-flash-1214",),
     ),
 }
 
@@ -159,12 +157,13 @@ _ROUTES_BY_PROVIDER: dict[ProviderName, dict[LogicalModel, _OpenRouterRoute]] = 
 
 # USD per 1M tokens, (prompt, completion). OpenRouter normally reports usage.cost;
 # this table is only the local fallback for _estimate_cost when usage.cost is absent.
-# Figures are OpenRouter's published per-model prices, read 2026-06-13 from the model
-# pages cited below (page-reported; a fallback estimate, not billing). Self-hosted
+# Figures are OpenRouter's published prices (a fallback estimate, not billing). Self-hosted
 # `local` models are free, so they intentionally have no entry and estimate to ~0.
 MODEL_PRICES: dict[str, tuple[float, float]] = {
-    # https://openrouter.ai/google/gemini-3.5-flash — $1.50 in / $9.00 out per 1M.
-    "google/gemini-3.5-flash": (1.50, 9.00),
+    # Read 2026-12-25; hosts differ, so this is the typical host, not the cheapest.
+    "deepseek/deepseek-v4.1-flash-1214": (0.075, 0.30),
+    # Read 2026-12-25; full price, without the launch discount.
+    "mistralai/mistral-5-flash": (0.21, 0.60),
     # https://openrouter.ai/google/gemini-3.1-flash-lite — $0.25 in / $1.50 out per 1M.
     "google/gemini-3.1-flash-lite": (0.25, 1.50),
 }
@@ -661,7 +660,7 @@ class LLMClient:
         client_o: Any = self._client_for_provider(provider)
         # `reasoning` is an OpenRouter routing directive; it means nothing to a
         # local server, so only send extra_body on the openrouter path.
-        extra_body = _openrouter_extra_body() if provider == "openrouter" else {}
+        extra_body = _openrouter_extra_body(model) if provider == "openrouter" else {}
         openrouter_kwargs: dict[str, Any] = {
             "model": model,
             "messages": [
@@ -714,7 +713,7 @@ class LLMClient:
         provider = provider or self._provider
         client_o: Any = self._client_for_provider(provider)
         # See _chat_json: extra_body carries an OpenRouter-only routing directive.
-        extra_body = _openrouter_extra_body() if provider == "openrouter" else {}
+        extra_body = _openrouter_extra_body(model) if provider == "openrouter" else {}
         openrouter_kwargs: dict[str, Any] = {
             "model": model,
             "messages": [
@@ -774,7 +773,7 @@ class LLMClient:
                 }
             ],
             "temperature": 0.0,
-            "extra_body": _openrouter_extra_body(),
+            "extra_body": _openrouter_extra_body(model),
             "timeout": timeout_s,
         }
         if max_tokens is not None:

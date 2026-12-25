@@ -163,9 +163,11 @@ for analysis. PDF pages are rendered to images and uploaded unredacted to
 OpenRouter for transcription. DOCX files use deterministic local text
 extraction unless `GANDER_DOCX_INGEST_MODE=llm` is set. Setting
 `GANDER_DOCX_INGEST_MODE=llm` also uploads unredacted DOCX text to the
-configured LLM provider. Salary searches send the detected role and market to
-web search engines via `ddgs` (Brave, DuckDuckGo, Yahoo and Mojeek by default).
-Queries may also include the detected city.
+configured LLM provider. OpenRouter calls go only to hosts on its zero data
+retention list. Google, which serves Gemini, is on that list but may keep
+prompts it flags for abuse. Salary searches send the detected role and market
+to web search engines via `ddgs` (Brave, DuckDuckGo, Yahoo and Mojeek by
+default). Queries may also include the detected city.
 Uploaded files are deleted from the server within an hour.
 
 To avoid PDF vision upload and use deterministic local PDF text extraction
@@ -245,13 +247,14 @@ Opt-in arbitrary-CV smoke:
 GANDER_SMOKE_CV=/absolute/path/to/cv.pdf GANDER_LLM_PROVIDER=openrouter OPENROUTER_API_KEY=... uv run pytest tests/test_arbitrary_cv_smoke.py -m live -q
 ```
 
-Current checked-in live corpus numbers are still pending an explicitly
-approved fresh provider-upload run; see `reports/SUMMARY.md`. The OpenRouter
-defaults use Gemini Flash-Lite primary with Gemini Flash as the per-slot
-fallback. The earlier spike that motivated the OpenRouter move measured Gemini
-Flash at 1.4s p50 for the four-call extract/score probe, with $0.0043
-provider-reported cost for those four calls. MiniMax M2.7-highspeed was slower
-on the same probe, around 16.6s p50, but had strong anchor survival.
+Current checked-in live corpus numbers are still pending an explicitly approved
+fresh provider-upload run; see `reports/SUMMARY.md`. Scoring, salary and growth
+run on DeepSeek Flash with Mistral Flash as the fallback; the other steps run
+on Gemini Flash-Lite with DeepSeek Flash as the fallback. The earlier spike
+that motivated the OpenRouter move measured Gemini Flash at 1.4s p50 for the
+four-call extract/score probe, with $0.0043 provider-reported cost for those
+four calls. MiniMax M2.7-highspeed was slower on the same probe, around 16.6s
+p50, but had strong anchor survival.
 
 ## Bias And Limits
 

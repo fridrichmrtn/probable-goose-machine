@@ -18,6 +18,7 @@ from gander.llm import (
     LLMClient,
     LLMProviderError,
     LogicalModel,
+    _openrouter_extra_body,
     _strip_think,
     check_env,
 )
@@ -40,24 +41,26 @@ class Echo(BaseModel):
     message: str
 
 
+_NO_REASONING_BODY = {"provider": {"zdr": True}, "reasoning": {"enabled": False}}
+
 _LOGICAL_MODELS: tuple[LogicalModel, ...] = ("reasoning", "cheap", "extract", "vision")
 
 _EXPECTED_DEFAULT_ROUTE: dict[LogicalModel, tuple[str, tuple[str, ...]]] = {
     "reasoning": (
-        "google/gemini-3.5-flash",
-        ("google/gemini-3.5-flash", "google/gemini-3.1-flash-lite"),
+        "deepseek/deepseek-v4.1-flash-1214",
+        ("deepseek/deepseek-v4.1-flash-1214", "mistralai/mistral-5-flash"),
     ),
     "cheap": (
         "google/gemini-3.1-flash-lite",
-        ("google/gemini-3.1-flash-lite", "google/gemini-3.5-flash"),
+        ("google/gemini-3.1-flash-lite", "deepseek/deepseek-v4.1-flash-1214"),
     ),
     "extract": (
         "google/gemini-3.1-flash-lite",
-        ("google/gemini-3.1-flash-lite", "google/gemini-3.5-flash"),
+        ("google/gemini-3.1-flash-lite", "deepseek/deepseek-v4.1-flash-1214"),
     ),
     "vision": (
         "google/gemini-3.1-flash-lite",
-        ("google/gemini-3.1-flash-lite", "google/gemini-3.5-flash"),
+        ("google/gemini-3.1-flash-lite", "deepseek/deepseek-v4.1-flash-1214"),
     ),
 }
 
@@ -150,7 +153,7 @@ def test_openrouter_constructs_with_defaults_and_model_overrides(
     monkeypatch.setenv("OPENROUTER_MODEL_EXTRACT", "anthropic/claude-opus-4.5")
     monkeypatch.setenv("OPENROUTER_MODEL_VISION", "qwen/qwen2.5-vl-72b-instruct")
     monkeypatch.setenv("OPENROUTER_MODEL_EXTRACT_FALLBACK", "google/gemini-3.1-flash-lite")
-    monkeypatch.setenv("OPENROUTER_MODEL_VISION_FALLBACK", "google/gemini-3.5-flash")
+    monkeypatch.setenv("OPENROUTER_MODEL_VISION_FALLBACK", "deepseek/deepseek-v4.1-flash-1214")
     assert client._resolve_model("reasoning", "openrouter") == "anthropic/claude-sonnet-4.5"
     assert client._resolve_model("cheap", "openrouter") == "anthropic/claude-haiku-4.5"
     assert client._resolve_model("extract", "openrouter") == "anthropic/claude-opus-4.5"
@@ -161,7 +164,7 @@ def test_openrouter_constructs_with_defaults_and_model_overrides(
     )
     assert client._resolve_models("vision") == (
         "qwen/qwen2.5-vl-72b-instruct",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     )
 
 
@@ -425,9 +428,11 @@ def test_local_per_slot_override_resolves_local_routes(
 def test_cost_usd_falls_back_to_model_prices_when_provider_cost_absent() -> None:
     client = object.__new__(LLMClient)
     client._provider = "openrouter"
-    prompt_price, completion_price = MODEL_PRICES["google/gemini-3.5-flash"]
+    prompt_price, completion_price = MODEL_PRICES["deepseek/deepseek-v4.1-flash-1214"]
     # 1M prompt + 1M completion tokens ⇒ exactly (prompt_price + completion_price).
-    cost = client._cost_usd("google/gemini-3.5-flash", 1_000_000, 1_000_000, None, "openrouter")
+    cost = client._cost_usd(
+        "deepseek/deepseek-v4.1-flash-1214", 1_000_000, 1_000_000, None, "openrouter"
+    )
     assert cost == pytest.approx(prompt_price + completion_price)
 
 
@@ -436,7 +441,7 @@ def test_cost_usd_prefers_provider_reported_cost() -> None:
     client = object.__new__(LLMClient)
     client._provider = "openrouter"
     # Provider-reported cost wins over the local estimate when present.
-    cost = client._cost_usd("google/gemini-3.5-flash", 1_000, 2_000, 0.0042, "openrouter")
+    cost = client._cost_usd("deepseek/deepseek-v4.1-flash-1214", 1_000, 2_000, 0.0042, "openrouter")
     assert cost == 0.0042
 
 
@@ -475,7 +480,7 @@ async def test_vision_ignores_local_override_and_uses_openrouter(
     assert fake_completions.kwargs is not None
     # Routed through the OpenRouter vision model + its routing directive.
     assert fake_completions.kwargs["model"] == _OPENROUTER_ROUTES["vision"].primary
-    assert fake_completions.kwargs["extra_body"] == {"reasoning": {"enabled": False}}
+    assert fake_completions.kwargs["extra_body"] == _NO_REASONING_BODY
     llm_event = next(e for e in events if e["event"] == "llm_call")
     assert llm_event["provider"] == "openrouter"
 
@@ -488,7 +493,7 @@ async def test_openrouter_chat_json_uses_openrouter_request_shape(
     client, fake_completions = _client_with_fake_chat("openrouter")
 
     text, prompt_tokens, completion_tokens, finish_reason, cost_usd = await client._chat_json(
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
         "System",
         "User",
         0.0,
@@ -499,7 +504,7 @@ async def test_openrouter_chat_json_uses_openrouter_request_shape(
     assert cost_usd == 0.00042
     assert fake_completions.kwargs is not None
     assert fake_completions.kwargs["response_format"] == {"type": "json_object"}
-    assert fake_completions.kwargs["extra_body"] == {"reasoning": {"enabled": False}}
+    assert fake_completions.kwargs["extra_body"] == _NO_REASONING_BODY
     assert "max_tokens" not in fake_completions.kwargs
 
 
@@ -509,7 +514,7 @@ async def test_openrouter_chat_json_handles_missing_usage() -> None:
     fake_completions.usage = None
 
     text, prompt_tokens, completion_tokens, finish_reason, cost_usd = await client._chat_json(
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
         "System",
         "User",
         0.0,
@@ -585,17 +590,17 @@ async def test_openrouter_extract_falls_back_from_lite_to_flash(
     assert echo == Echo(message="pong")
     assert [call["model"] for call in fake_completions.all_kwargs] == [
         "google/gemini-3.1-flash-lite",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
     fallback = next(e for e in events if e["event"] == "llm_model_fallback")
     assert fallback["logical_model"] == "extract"
     assert fallback["from_model"] == "google/gemini-3.1-flash-lite"
-    assert fallback["to_model"] == "google/gemini-3.5-flash"
+    assert fallback["to_model"] == "deepseek/deepseek-v4.1-flash-1214"
     llm_event = next(e for e in events if e["event"] == "llm_call")
-    assert llm_event["model"] == "google/gemini-3.5-flash"
+    assert llm_event["model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert llm_event["models_attempted"] == [
         "google/gemini-3.1-flash-lite",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
 
 
@@ -609,7 +614,7 @@ async def test_openrouter_chat_text_uses_openrouter_request_shape_and_handles_mi
     fake_completions.usage = None
 
     text, prompt_tokens, completion_tokens, finish_reason, cost_usd = await client._chat_text(
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
         "System",
         "User",
         0.0,
@@ -619,7 +624,7 @@ async def test_openrouter_chat_text_uses_openrouter_request_shape_and_handles_mi
     assert (prompt_tokens, completion_tokens, finish_reason) == (0, 0, "stop")
     assert cost_usd is None
     assert fake_completions.kwargs is not None
-    assert fake_completions.kwargs["extra_body"] == {"reasoning": {"enabled": False}}
+    assert fake_completions.kwargs["extra_body"] == _NO_REASONING_BODY
     assert "max_tokens" not in fake_completions.kwargs
     assert "response_format" not in fake_completions.kwargs
 
@@ -645,17 +650,17 @@ async def test_openrouter_complete_text_falls_back_from_lite_to_flash(
     assert text == "Normalized transcript."
     assert [call["model"] for call in fake_completions.all_kwargs] == [
         "google/gemini-3.1-flash-lite",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
     fallback = next(e for e in events if e["event"] == "llm_model_fallback")
     assert fallback["logical_model"] == "cheap"
     assert fallback["from_model"] == "google/gemini-3.1-flash-lite"
-    assert fallback["to_model"] == "google/gemini-3.5-flash"
+    assert fallback["to_model"] == "deepseek/deepseek-v4.1-flash-1214"
     llm_event = next(e for e in events if e["event"] == "llm_call")
-    assert llm_event["model"] == "google/gemini-3.5-flash"
+    assert llm_event["model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert llm_event["models_attempted"] == [
         "google/gemini-3.1-flash-lite",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
 
 
@@ -669,7 +674,22 @@ async def test_openrouter_reasoning_opt_in_drops_disable_flag(
     await client._chat_json("anthropic/claude-haiku-4.5", "System", "User", 0.0)
 
     assert fake_completions.kwargs is not None
-    assert fake_completions.kwargs["extra_body"] == {}
+    assert fake_completions.kwargs["extra_body"] == {"provider": {"zdr": True}}
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("slot", _LOGICAL_MODELS)
+def test_openrouter_default_routes_get_a_reasoning_setting_they_accept(
+    slot: LogicalModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENROUTER_REASONING", raising=False)
+    route = _OPENROUTER_ROUTES[slot]
+    for model in (route.primary, *route.fallbacks):
+        assert _openrouter_extra_body(model) == (
+            {"provider": {"zdr": True}, "reasoning": {"effort": "low"}}
+            if model == "mistralai/mistral-5-flash"  # refuses reasoning off
+            else _NO_REASONING_BODY
+        )
 
 
 @pytest.mark.fast
@@ -697,7 +717,7 @@ async def test_openrouter_complete_vision_text_uses_image_url_and_telemetry(
     assert content[0] == {"type": "text", "text": "Transcribe this page."}
     assert content[1]["type"] == "image_url"
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
-    assert fake_completions.kwargs["extra_body"] == {"reasoning": {"enabled": False}}
+    assert fake_completions.kwargs["extra_body"] == _NO_REASONING_BODY
     llm_event = next(e for e in events if e["event"] == "llm_call")
     assert llm_event["provider"] == "openrouter"
     assert llm_event["model"] == "google/gemini-3.1-flash-lite"
@@ -748,17 +768,17 @@ async def test_openrouter_complete_vision_text_falls_back_to_flash(
     assert text == "Fallback vision transcript"
     assert [call["model"] for call in fake_completions.all_kwargs] == [
         "google/gemini-3.1-flash-lite",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
     fallback = next(e for e in events if e["event"] == "llm_model_fallback")
     assert fallback["logical_model"] == "vision"
     assert fallback["from_model"] == "google/gemini-3.1-flash-lite"
-    assert fallback["to_model"] == "google/gemini-3.5-flash"
+    assert fallback["to_model"] == "deepseek/deepseek-v4.1-flash-1214"
     llm_event = next(e for e in events if e["event"] == "llm_call")
-    assert llm_event["model"] == "google/gemini-3.5-flash"
+    assert llm_event["model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert llm_event["models_attempted"] == [
         "google/gemini-3.1-flash-lite",
-        "google/gemini-3.5-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
 
 

@@ -444,7 +444,7 @@ async def test_plan_growth_drops_ban_phrase_action(
     assert isinstance(result, list)
     assert len(result) == 4
     assert all(banned_what != a.what for a in result)
-    assert captured["max_tokens"] == 1536
+    assert captured["max_tokens"] == 8192
 
     drop_evt = next(
         e for e in events if e["event"] == "growth_action_dropped" and e["reason"] == "ban_phrase"
