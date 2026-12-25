@@ -835,25 +835,27 @@ async def test_plan_growth_truncates_to_five_actions(
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize("midpoint", [137000, None])
 async def test_plan_growth_user_message_includes_salary_midpoint_and_components(
     monkeypatch: pytest.MonkeyPatch,
+    midpoint: int | None,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-stub")
 
     captured: dict[str, str] = {}
 
     async def fake_complete_json(self: LLMClient, **kwargs: Any) -> Any:
-        captured["user"] = kwargs["user"]
+        captured.setdefault("user", kwargs["user"])
         # Return a minimal valid payload so the stage exits cleanly via the
         # < 3 verified path; we only care about the captured user payload.
         return _GrowthList(actions=[])
 
     monkeypatch.setattr(LLMClient, "complete_json", fake_complete_json)
 
-    await plan_growth(_redacted(), _profile(), _score(), salary_midpoint=137000, currency="CZK")
+    await plan_growth(_redacted(), _profile(), _score(), salary_midpoint=midpoint, currency="CZK")
 
     user_payload = captured["user"]
-    assert "137000" in user_payload
+    assert json.loads(user_payload)["salary_midpoint"] == midpoint
     assert "CZK" in user_payload
     assert "skills" in user_payload
     assert "Strong Python and streaming stack." in user_payload
@@ -1129,8 +1131,7 @@ async def test_plan_growth_drops_softener_action(
         if e["event"] == "growth_action_dropped" and e["reason"] == "softener_phrase"
     )
     assert drop_evt["stage"] == "growth"
-    assert drop_evt["phrase"] == "explore"
-    assert drop_evt["what"].startswith("Explore managed Kafka")
+    assert {"phrase", "what"}.isdisjoint(drop_evt)
 
 
 @pytest.mark.fast
@@ -1334,6 +1335,7 @@ async def test_plan_growth_emits_possible_boilerplate_on_baseline_overlap(
     assert isinstance(result, list)
     boilerplate_evt = next(e for e in events if e["event"] == "growth_possible_boilerplate")
     assert boilerplate_evt["max_overlap"] == 1.0
+    assert "what" not in boilerplate_evt
 
 
 @pytest.mark.fast
@@ -1540,7 +1542,7 @@ def test_compute_employer_hints_emits_fallback_event() -> None:
 
 
 @pytest.mark.fast
-async def test_unverified_anchor_drop_event_includes_quote(
+async def test_unverified_anchor_drop_event_omits_cv_and_model_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-stub")
@@ -1575,9 +1577,7 @@ async def test_unverified_anchor_drop_event_includes_quote(
         for e in events
         if e["event"] == "growth_action_dropped" and e["reason"] == "unverified_anchor"
     )
-    # The rejected quote travels with the event so live-run drops are debuggable
-    # without re-running the model (capped at 120 chars).
-    assert drop_evt["quote"] == fabricated
+    assert {"what", "quote", "detail"}.isdisjoint(drop_evt)
 
 
 # --- Workstream C: declared-setting validation ---
@@ -1845,8 +1845,7 @@ async def test_plan_growth_drops_closed_employer_target(
     assert len(drop_evts) == 1
     evt = drop_evts[0]
     assert evt["stage"] == "growth"
-    assert evt["detail"] == "TD SYNNEX"
-    assert evt["what"].startswith("Rebuild the pricing engine")
+    assert {"what", "detail"}.isdisjoint(evt)
 
 
 @pytest.mark.fast
@@ -2147,7 +2146,7 @@ def test_unverified_anchor_drop_caps_stored_quote() -> None:
     assert drops[0].reason == "unverified_anchor"
     assert drops[0].quote == long_quote[:120]
     evt = next(e for e in events if e["event"] == "growth_action_dropped")
-    assert evt["quote"] == long_quote[:120]
+    assert "quote" not in evt
 
     msg = _build_retry_user_message("BASE", kept=[], drops=drops, needed=3, current_employers=[])
     assert long_quote[:120] in msg

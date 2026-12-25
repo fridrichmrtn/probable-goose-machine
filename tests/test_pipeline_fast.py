@@ -135,7 +135,7 @@ def _patch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
         redacted: RedactedCV,
         profile: Profile,
         score: Score,
-        salary_midpoint: int,
+        salary_midpoint: int | None,
         currency: str,
         market_name: str | None = None,
     ) -> list[GrowthAction]:
@@ -336,6 +336,7 @@ async def test_salary_failure_short_circuits_confidence_without_llm(
 ) -> None:
     _patch_happy_path(monkeypatch)
     judge_called = False
+    growth_midpoints: list[int | None] = []
 
     async def _salary_fail(profile: Profile) -> StageFailure:
         return StageFailure(stage="salary", user_message="Insufficient market data")
@@ -347,8 +348,20 @@ async def test_salary_failure_short_circuits_confidence_without_llm(
         judge_called = True
         return _confidence()
 
+    async def _growth_capture(
+        redacted: RedactedCV,
+        profile: Profile,
+        score: Score,
+        salary_midpoint: int | None,
+        currency: str,
+        market_name: str | None = None,
+    ) -> list[GrowthAction]:
+        growth_midpoints.append(salary_midpoint)
+        return _growth()
+
     monkeypatch.setattr(pipeline, "estimate_salary", _salary_fail)
     monkeypatch.setattr(pipeline, "judge", _judge_should_not_run)
+    monkeypatch.setattr(pipeline, "plan_growth", _growth_capture)
     reports = await _collect(pipeline.run(b"x", "cv.pdf"))
     final = reports[-1]
     # Salary failed.
@@ -358,9 +371,8 @@ async def test_salary_failure_short_circuits_confidence_without_llm(
     assert final.confidence.tier == "Low"
     assert "Insufficient market data" in final.confidence.rationale
     assert judge_called is False
-    # Score still ran (parallel with salary), so growth can use it… but Decision
-    # A in the T15 plan requires BOTH score AND salary. Growth cascades.
-    assert isinstance(final.growth, StageFailure)
+    assert growth_midpoints == [None]
+    assert final.growth == _growth()
 
 
 @pytest.mark.fast
@@ -372,7 +384,7 @@ async def test_salary_ratelimit_degrades_only_salary_block(
     Runs the REAL estimate_salary against a DDG stub that always rate-limits;
     every other stage stays canned-success. The rendered body must carry the
     rate-limit copy in the salary block while score renders real content and
-    growth degrades with its cascade copy instead of crashing the report.
+    growth renders its actions.
     """
     _patch_happy_path(monkeypatch)
     monkeypatch.setattr(pipeline, "estimate_salary", salary.estimate_salary)
@@ -394,7 +406,8 @@ async def test_salary_ratelimit_degrades_only_salary_block(
     assert "Overall score" in body
     assert "Confidence" in body
     assert "Plan" in body
-    assert "Cannot generate growth plan without salary baseline" in body
+    assert final.statuses["growth"] == "done"
+    assert _growth()[0].what in body
 
 
 @pytest.mark.fast
@@ -417,7 +430,7 @@ async def test_score_failure_cascades_growth_without_calling_it(
     reports = await _collect(pipeline.run(b"x", "cv.pdf"))
     final = reports[-1]
     assert isinstance(final.score, StageFailure)
-    # Salary succeeded but growth cascades per Decision A.
+    # Growth requires a score.
     assert isinstance(final.salary, SalaryEstimate)
     assert isinstance(final.growth, StageFailure)
     assert "without scoring" in final.growth.user_message

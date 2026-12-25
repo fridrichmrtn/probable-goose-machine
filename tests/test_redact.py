@@ -75,6 +75,31 @@ def test_year_range_redacts_both_years() -> None:
     year_entries = [r for r in result.audit_log if r.kind == "year"]
     assert len(year_entries) == 2
     assert {e.original for e in year_entries} == {"2015", "2020"}
+    assert result.years_experience_deterministic == 5
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("Date of birth: March 1987", "Date of birth: [YEAR]"),
+        ("Datum narození: 15. března 1990", "Datum narození: [YEAR]"),
+        ("Rok narození: 1990", "Rok narození: [YEAR]"),
+        ("Born in 1990", "Born in [YEAR]"),
+        ("Born on March 15, 1987", "Born on [YEAR]"),
+        ("Narozen dne 1990-03-15", "Narozen dne [YEAR]"),
+        ("Age: 34", "Age: [YEAR]"),
+        ("Věk: 34", "Věk: [YEAR]"),
+        ("order age 120 days", "order age 120 days"),
+        ("children age 3-6", "children age 3-6"),
+        ("average age 45", "average age 45"),
+        ("born in Prague, graduated 2010", "born in Prague, graduated 2010"),
+    ],
+)
+def test_birth_date_and_age_context(line: str, expected: str) -> None:
+    result = redact(line)
+    assert isinstance(result, RedactedCV)
+    assert result.text == expected
 
 
 @pytest.mark.fast
@@ -145,11 +170,23 @@ def test_url_redaction_does_not_eat_phone_in_path() -> None:
 
 
 @pytest.mark.fast
+def test_schemeless_url_requires_www_or_profile_host() -> None:
+    cv = (
+        "Node.js/Express\nASP.NET/Core\nNext.js/React\n"
+        "github.com/jnovak\ncz.linkedin.com/in/jan-novak\nwww.jannovak.cz/cv"
+    )
+    result = redact(cv)
+    assert isinstance(result, RedactedCV)
+    assert result.text == "Node.js/Express\nASP.NET/Core\nNext.js/React\n[URL]\n[URL]\n[URL]"
+
+
+@pytest.mark.fast
 def test_postcode_only_redacted_near_city_context() -> None:
     pos = redact("Korunní 12, Praha 110 00")
     assert isinstance(pos, RedactedCV)
     assert "[POSTCODE]" in pos.text
     assert "110 00" not in pos.text
+    assert pos.text == "[ADDRESS], Praha [POSTCODE]"
 
     bare = redact("110 00")
     assert isinstance(bare, RedactedCV)
@@ -163,6 +200,14 @@ def test_postcode_only_redacted_near_city_context() -> None:
 
 
 @pytest.mark.fast
+def test_postcode_before_locality_requires_initial_capital() -> None:
+    cv = "Served 12 stores, 15000 customers\nDlouhá 12, 110 00 Praha"
+    result = redact(cv)
+    assert isinstance(result, RedactedCV)
+    assert result.text == "Served 12 stores, 15000 customers\n[ADDRESS], [POSTCODE] Praha"
+
+
+@pytest.mark.fast
 def test_name_label_form_redacted() -> None:
     result = redact("Name: Jane Smith")
     assert isinstance(result, RedactedCV)
@@ -170,6 +215,80 @@ def test_name_label_form_redacted() -> None:
     assert "[NAME]" in result.text
     # The label itself survives — only the value is masked.
     assert "Name:" in result.text
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("name", ["JAN NOVAK", "Ing. Jan Novák, MBA"])
+def test_header_pii_is_redacted_without_masking_cv_evidence(name: str) -> None:
+    cv = (
+        f"PROFESSIONAL SUMMARY\n{name}\nSenior Data Engineer\n"
+        "Datum narození: 15. 3. 1990\nBorn 1990. Age: 34\n"
+        "Adresa: Dlouhá 12, 110 00 Praha 1\n"
+        "github.com/jnovak\nlinkedin.com/in/jan-novak\n"
+        "WORK EXPERIENCE\nPRACOVNÍ ZKUŠENOSTI\nSENIOR DATA ENGINEER\n"
+        "ACME SYSTEMS\n2019 - 2023\n03/2020 - present\nNode.js and ASP.NET"
+    )
+    result = redact(cv)
+    assert isinstance(result, RedactedCV)
+    assert result.text.splitlines() == [
+        "PROFESSIONAL SUMMARY",
+        "[NAME]",
+        "Senior Data Engineer",
+        "Datum narození: [YEAR]",
+        "Born [YEAR]. Age: [YEAR]",
+        "Adresa: [ADDRESS], [POSTCODE] Praha 1",
+        "[URL]",
+        "[URL]",
+        "WORK EXPERIENCE",
+        "PRACOVNÍ ZKUŠENOSTI",
+        "SENIOR DATA ENGINEER",
+        "ACME SYSTEMS",
+        "[YEAR] - [YEAR]",
+        "03/[YEAR] - present",
+        "Node.js and ASP.NET",
+    ]
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("REGISTERED NURSE\nJane Smith", "[NAME]\n[NAME]"),
+        ("PERSONAL DETAILS\nJane Smith", "[NAME]\n[NAME]"),
+        ("PRODUCT DESIGN\nJane Doe", "[NAME]\n[NAME]"),
+        ("OSOBNÍ ÚDAJE\nJan Novák", "[NAME]\n[NAME]"),
+        ("JAN NOVÁK", "[NAME]"),
+        ("JAN KAREL NOVÁK", "[NAME]"),
+        ("JAN NOVÁK\nWarehouse Worker", "[NAME]\n[NAME]"),
+        ("Jan Novák\nWAREHOUSE WORKER", "[NAME]\nWAREHOUSE WORKER"),
+        (
+            "PROFESSIONAL SUMMARY\nSENIOR DATA ENGINEER",
+            "PROFESSIONAL SUMMARY\nSENIOR DATA ENGINEER",
+        ),
+        ("Jan Novák, PhD", "[NAME]"),
+        ("Jan Novák, MBA", "[NAME]"),
+        ("prof. Jan Novák", "[NAME]"),
+        ("Ing. Jan Novák, Ph.D.", "[NAME]"),
+        ("JUDr. Ing. Jan Novák, Ph.D., MBA", "[NAME]"),
+        ("Charles University, Praha", "Charles University, Praha"),
+        (
+            "Education\nCharles University\n2005 - 2010\nContact\nJan Novák\njan@x.com",
+            "Education\nCharles University\n[YEAR] - [YEAR]\nContact\n[NAME]\n[EMAIL]",
+        ),
+    ],
+)
+def test_header_name_scan_preserves_sections_and_redacts_name(header: str, expected: str) -> None:
+    result = redact(header)
+    assert isinstance(result, RedactedCV)
+    assert result.text == expected
+
+
+@pytest.mark.fast
+def test_header_name_handles_long_invalid_degree_suffix() -> None:
+    cv = "X," + "A" * 5000 + "!\nfoo"
+    result = redact(cv)
+    assert isinstance(result, RedactedCV)
+    assert result.text == cv
 
 
 @pytest.mark.fast
@@ -238,9 +357,7 @@ def test_single_line_header_with_phone_redacts_name() -> None:
 
 @pytest.mark.fast
 def test_all_caps_section_header_is_not_redacted_as_name() -> None:
-    """Codex P2: '_is_title_word' must reject fully-uppercase tokens, or
-    headings like 'PROFESSIONAL SUMMARY' get masked as [NAME] (corrupting
-    content AND preventing the real name from being caught later)."""
+    """Keep the heading while scanning for the candidate's name."""
     cv = "PROFESSIONAL SUMMARY\nJan Novotný\njan@example.com"
     result = redact(cv)
     assert isinstance(result, RedactedCV)
@@ -595,6 +712,14 @@ def test_street_address_in_header_redacted() -> None:
     assert "[ADDRESS]" in result.text
     assert "Main Street" not in result.text
     assert any(r.kind == "address" for r in result.audit_log)
+
+
+@pytest.mark.fast
+def test_czech_residence_label_redacts_street_without_postcode() -> None:
+    cv = "Bydliště: Dlouhá 12, Praha\nPython 3, Django\nPraha 5, Smíchov"
+    result = redact(cv)
+    assert isinstance(result, RedactedCV)
+    assert result.text == "Bydliště: [ADDRESS], Praha\nPython 3, Django\nPraha 5, Smíchov"
 
 
 @pytest.mark.fast

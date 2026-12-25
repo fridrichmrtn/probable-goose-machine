@@ -245,8 +245,8 @@ def test_role_normalized_event_emitted() -> None:
     role_events = [e for e in events if e["event"] == "role_normalized"]
     assert len(role_events) == 1
     payload = role_events[0]
-    assert payload["detected"] == "Member of Staff"
-    assert payload["canonical"] == "head of data science"
+    assert "detected" not in payload
+    assert "canonical" not in payload
     assert payload["seniority"] == "head"
     assert payload["source"] == "named_headline"
 
@@ -262,7 +262,7 @@ def test_role_unrecognized_event_emitted() -> None:
     unrecognized = [e for e in events if e["event"] == "role_unrecognized"]
     assert len(unrecognized) == 1
     payload = unrecognized[0]
-    assert payload["detected"] == "Wizard of Bytes"
+    assert "detected" not in payload
     assert payload["fallback"] == "mid"
     assert result.source == "unrecognized"
     assert result.seniority_band == "mid"
@@ -360,6 +360,46 @@ def test_valid_mid_detected_role_not_overridden_by_prior_head_title() -> None:
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(
+    ("title", "band", "is_management"),
+    [
+        ("Data Science Intern", "junior", False),
+        ("Graduate Trainee", "junior", False),
+        ("Product Manager Intern", "junior", False),
+        ("Intern Program Manager", "senior", True),
+        ("Graduate Trainee Manager", "senior", True),
+        ("Junior Product Manager", "junior", False),
+        ("Stážista – datový analytik", "junior", False),
+        ("Stážistka", "junior", False),
+        ("Praktikant", "junior", False),
+        ("Praktikantka", "junior", False),
+        ("Data Science Internship", "junior", False),
+    ],
+)
+def test_entry_level_titles_respect_management_word_order(
+    title: str, band: str, is_management: bool
+) -> None:
+    result = normalize_role(title, 8, [title, "Head of Data Science"])
+    assert result.seniority_band == band
+    assert result.is_management is is_management
+    assert result.source == "market_token"
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("prior_title", ["Engineering Manager", "Head of Engineering"])
+def test_related_management_title_lifts_ic(prior_title: str) -> None:
+    result = normalize_role("Software Engineer", 10, ["Software Engineer", prior_title])
+    assert result.seniority_band == "staff"
+
+
+@pytest.mark.fast
+def test_unrelated_management_title_does_not_lift_ic() -> None:
+    result = normalize_role("Data Scientist", 8, ["Data Scientist", "Store Manager"])
+    assert result.canonical_role == "data scientist"
+    assert result.seniority_band == "senior"
+
+
+@pytest.mark.fast
 def test_role_recovery_ignores_sentence_shaped_experience_summaries() -> None:
     """Sentence-shaped experience summaries count for neither canonical recovery
     nor the band floor. The 16-word "Senior Manager AI ... managed two squads"
@@ -385,16 +425,8 @@ def test_role_recovery_ignores_sentence_shaped_experience_summaries() -> None:
 
 
 @pytest.mark.fast
-def test_research_engineer_with_management_history_floors_to_staff() -> None:
-    """Regression for the reported defect: a long-tenured research engineer whose
-    CV shows a management history was anchored at IC/mid, poisoning the salary
-    search. The canonical title stays "research engineer" (accepted as correct),
-    but the band must floor to staff so the salary anchor reflects ~10y tenure +
-    demonstrated leadership. Mirrors the Profile.pdf shape without sending the CV:
-    the extractor's prose summaries carry a title-shaped prefix ("Head of Data
-    Science & Analytics", "Senior Manager AI & Data Science") that supplies the
-    management evidence, while the current IC role appears first so canonical
-    recovery keeps "research engineer"."""
+def test_research_engineer_with_other_management_titles_keeps_senior_band() -> None:
+    """The current research role needs its own leadership evidence for a staff lift."""
     result = normalize_role(
         "Research Engineer",
         10,
@@ -406,7 +438,7 @@ def test_research_engineer_with_management_history_floors_to_staff() -> None:
     )
 
     assert result.canonical_role == "research engineer"
-    assert result.seniority_band == "staff"
+    assert result.seniority_band == "senior"
     assert result.is_management is False
     assert result.source == "market_token"
 
@@ -517,10 +549,15 @@ async def test_async_wrapper_calls_llm_for_unrecognized(
 
     monkeypatch.setattr("gander.normalize._llm_canonicalize_role", fake_canonicalize)
 
-    result = await normalize_role_with_llm_fallback("Wizard of Bytes", 12, [])
+    events: list[dict[str, Any]] = []
+    with subscribe(events.append):
+        result = await normalize_role_with_llm_fallback("Wizard of Bytes", 12, [])
     assert result.source == "llm_fallback"
     assert result.canonical_role == "head of data science"
     assert len(fake_calls) == 1
+    payload = next(event for event in events if event["event"] == "role_normalized")
+    assert "detected" not in payload
+    assert "canonical" not in payload
     # Sanity-check the LLM schema is callable (the test patches it out, but the
     # real one must exist to keep the import path live).
     _ = _LLMCanonicalRole.model_fields

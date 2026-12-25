@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Literal, cast
 
 import pytest
+from pydantic import ValidationError
 
 from gander.errors import StageFailure
 from gander.report import STYLE, _md, render_html, render_markdown, render_tracker
@@ -421,10 +422,9 @@ def test_render_html_populated_contains_expected_content() -> None:
     # All four component display names render in the grid.
     for label in ("Skills", "Experience", "Education", "Soft"):
         assert label in out
-    # Source domain rendered as <span>, NOT as a bare URL or `[domain]` markdown.
-    assert '<span class="gander-source-domain">platy.cz</span>' in out
-    assert "https://platy.cz" not in out
-    # [domain]: markdown syntax must NOT appear in HTML output.
+    # Source links use the domain as the visible label.
+    assert 'class="gander-source-domain" href="https://platy.cz/path"' in out
+    assert ">https://platy.cz" not in out
     assert "[platy.cz]:" not in out
     # Components render as always-visible tiles in a grid.
     assert '<div class="gander-components-grid" role="list">' in out
@@ -551,6 +551,7 @@ def test_render_html_includes_about_banner_on_success_path() -> None:
     # Grounded framing, not invented claims.
     assert "candidate hypotheses to validate" in out
     assert "not validated for fairness across protected groups" in out
+    assert "PDF pages are sent unredacted to the model provider for transcription" in out
 
 
 @pytest.mark.fast
@@ -1070,15 +1071,12 @@ def test_render_html_failure_callout_escapes_html() -> None:
     assert 'class="gander-callout"' in out
 
 
-# ---------- render_html — salary sources use HTML, not markdown ----------
-
-
 @pytest.mark.fast
-def test_render_html_salary_source_uses_span_not_markdown_bracket() -> None:
-    # HTML path uses <span class="gander-source-domain">, not `[domain]:`.
+def test_render_html_salary_source_links_to_search_result() -> None:
     report = _make_report()
     out = render_html(report)
-    assert '<span class="gander-source-domain">platy.cz</span>' in out
+    assert 'href="https://platy.cz/path"' in out
+    assert 'target="_blank" rel="noopener noreferrer">platy.cz</a>' in out
     assert "[platy.cz]:" not in out
 
 
@@ -1118,11 +1116,25 @@ def test_render_markdown_band_with_newline_does_not_split_heading() -> None:
 
 
 @pytest.mark.fast
-def test_render_markdown_source_line_uses_bracket_domain_format() -> None:
-    # Markdown download path uses `[domain]: "snippet"` format.
+def test_render_markdown_source_line_links_to_search_result() -> None:
     out = render_markdown(_make_report())
-    assert "[platy.cz]:" in out
-    assert "https://platy.cz" not in out
+    assert '[platy.cz](https://platy.cz/path): "median CZK 95k"' in out
+
+
+@pytest.mark.fast
+def test_render_salary_source_url_is_escaped_in_both_formats() -> None:
+    source = Source(url="http://example.com/a(b)?x=1&y=2", snippet="pay", domain="example.com")
+    report = _make_report(salary=_salary().model_copy(update={"sources": [source]}))
+
+    assert 'href="http://example.com/a(b)?x=1&amp;y=2"' in render_html(report)
+    assert r"[example.com](http://example.com/a\(b\)?x=1&amp;y=2)" in render_markdown(report)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "//example.com/salary", ""])
+def test_source_schema_rejects_unusable_urls(url: str) -> None:
+    with pytest.raises(ValidationError, match="url"):
+        Source.model_validate({"url": url, "snippet": "pay", "domain": "example.com"})
 
 
 @pytest.mark.fast
@@ -1192,6 +1204,7 @@ def test_render_markdown_about_section_present() -> None:
     assert "## About this report" in out
     assert "candidate hypotheses to validate" in out
     assert "not validated for fairness across protected groups" in out
+    assert "PDF pages are sent unredacted to the model provider for transcription" in out
 
 
 @pytest.mark.fast

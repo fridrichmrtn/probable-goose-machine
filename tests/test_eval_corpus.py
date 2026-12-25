@@ -82,7 +82,10 @@ def test_summarize_growth_ok_degraded_failed() -> None:
         {"stage": "growth", "event": "growth_degraded", "count": 1},
     ]
 
-    ok = eval_corpus._summarize_growth(SimpleNamespace(growth=["a", "b", "c"]), [])
+    salary_failure = StageFailure(stage="salary", user_message="Insufficient market data")
+    ok = eval_corpus._summarize_growth(
+        SimpleNamespace(growth=["a", "b", "c"], salary=salary_failure), []
+    )
     assert ok.status == "ok"
     assert ok.drops_by_reason == {}
     assert ok.retries == 0
@@ -113,7 +116,6 @@ def _pipeline_growth_cascade_messages() -> list[str]:
         pipeline._CASCADE_PROFILE_FAILED["growth"],
         pipeline._GROWTH_NO_BASELINE,
         pipeline._GROWTH_NEEDS_SCORE,
-        pipeline._GROWTH_NEEDS_SALARY,
     ]
 
 

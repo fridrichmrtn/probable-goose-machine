@@ -19,7 +19,12 @@ from gander.schemas import (
     RedactedCV,
     Score,
 )
-from gander.score import _ComponentList, _education_credential_floor, score_profile
+from gander.score import (
+    _ComponentList,
+    _education_credential_floor,
+    _verify_components,
+    score_profile,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "cvs"
@@ -146,6 +151,31 @@ _VERIFIES_EDUCATION = Anchor(
 _VERIFIES_SOFT = Anchor(
     quote="mentored four junior engineers across two squads", section="Work Experience"
 )
+
+
+@pytest.mark.fast
+def test_score_keeps_grounded_quote_in_wrong_named_section() -> None:
+    grounded = Component(
+        name="experience",
+        score_0_100=65,
+        justification=".",
+        anchor=Anchor(quote=_VERIFIES_EXPERIENCE.quote, section="Skills"),
+    )
+    invented = Component(
+        name="skills",
+        score_0_100=70,
+        justification=".",
+        anchor=Anchor(
+            quote="Invented a distributed database to support global trade", section="Skills"
+        ),
+    )
+
+    verified, dropped = _verify_components(
+        _ComponentList(components=[grounded, invented]), RedactedCV(text=_T25_CV, audit_log=[])
+    )
+
+    assert verified == {"experience": grounded}
+    assert dropped == 1
 
 
 @pytest.mark.fast
@@ -734,6 +764,36 @@ async def test_score_retry_preserves_previously_verified_components(
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize("retry_response", [RuntimeError("retry failed"), {"components": []}])
+async def test_score_keeps_verified_experience_when_retry_fails(
+    monkeypatch: pytest.MonkeyPatch, retry_response: Any
+) -> None:
+    first = _ComponentList(
+        components=[
+            Component(
+                name="experience", score_0_100=65, justification=".", anchor=_VERIFIES_EXPERIENCE
+            ),
+        ]
+    )
+    responses = iter([first, retry_response])
+
+    async def fake_complete_json(self: LLMClient, **kwargs: Any) -> Any:
+        response = next(responses)
+        if isinstance(response, RuntimeError):
+            raise response
+        return response
+
+    monkeypatch.setattr(LLMClient, "complete_json", fake_complete_json)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-stub")
+
+    result = await score_profile(RedactedCV(text=_T25_CV, audit_log=[]), _t25_profile())
+
+    assert isinstance(result, Score)
+    assert result.components == first.components
+    assert set(result.dropped) == {"skills", "education", "soft_signals"}
+
+
+@pytest.mark.fast
 def test_score_total_arithmetic_drop_as_zero() -> None:
     # Concrete arithmetic per T25_score_partial.md §Deliverables:
     # partial (exp:80, edu:60, soft:40; skills dropped) → 80*0.30 + 60*0.20 +
@@ -1030,13 +1090,10 @@ async def test_phd_fixture_education_lands_in_doctorate_band() -> None:
 
 
 @pytest.mark.fast
-async def test_score_section_blind_fail_cap(
+async def test_score_keeps_grounded_quotes_when_all_headings_miss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # CV body has all 4 anchorable phrases but NO `## SectionName` headers.
-    # Each component anchor is section-tagged → every verify_quote call hits
-    # the whole-CV fallback. 4 misses > cap of 2 → stage fails closed with
-    # section_blind_fail rather than silently letting fallback carry it.
+    # Each anchor uses the whole-CV fallback when its named heading is absent.
     cv_text = (
         "Built a recommendation system that reduced churn by eighteen percent.\n"
         "Mentored four junior engineers across two squads in the platform team.\n"
@@ -1106,24 +1163,19 @@ async def test_score_section_blind_fail_cap(
     with subscribe(events.append):
         result = await score_profile(redacted, profile)
 
-    assert isinstance(result, StageFailure)
-    assert result.stage == "score"
-    assert "section anchors unavailable" in result.user_message.lower()
-
-    blind_evt = next(e for e in events if e["event"] == "section_blind_fail")
-    assert blind_evt["stage"] == "score"
-    assert blind_evt["miss_count"] == 4
+    assert isinstance(result, Score)
+    assert result.dropped == []
+    assert {comp.name for comp in result.components} == set(COMPONENT_WEIGHTS)
 
     miss_events = [e for e in events if e["event"] == "verify_section_miss"]
     assert len(miss_events) == 4
 
 
 @pytest.mark.fast
-async def test_score_section_miss_under_cap_does_not_fail(
+async def test_score_keeps_grounded_quotes_with_mixed_heading_matches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Two of four anchors miss their section header. 2 ≤ cap=2 → stage still
-    # completes; the fallback rescues the anchors and verified components ship.
+    # Two of four anchors verify through the whole-CV fallback.
     cv_text = (
         "## Skills\n"
         "Python, PyTorch, async pipelines, vector databases, distributed systems work.\n"

@@ -8,7 +8,14 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from gander.errors import StageFailure
-from gander.extract import MIN_CV_SCORE, _cv_composite_score, extract_profile, load_prompt
+from gander.extract import (
+    MIN_CV_SCORE,
+    _cv_composite_score,
+    _evidence_key,
+    _is_embedded_title,
+    extract_profile,
+    load_prompt,
+)
 from gander.ingest import LOW_EVIDENCE_MSG, extract_text
 from gander.llm import LLMClient
 from gander.obs import subscribe
@@ -233,6 +240,7 @@ async def test_extract_salvages_skills_and_soft_signals_from_long_cv_lines(
 
     salvaged = [e for e in events if e["event"] == "evidence_salvaged"]
     assert [e["field"] for e in salvaged] == ["skills", "soft_signals"]
+    assert all("section" not in event for event in salvaged)
     verify_events = [e for e in events if e["event"] == "verify" and e["stage"] == "extract"]
     assert verify_events[0]["kept"] == 3
 
@@ -392,7 +400,7 @@ async def test_validation_error_from_llm_becomes_stage_failure(
 async def test_tenure_override_event_emitted(monkeypatch: pytest.MonkeyPatch) -> None:
     """T28 R7: when L2 produced a deterministic tenure that differs from the
     LLM's `detected_years_experience` by >=1, the extract stage emits a
-    `tenure_override` event with `llm`, `deterministic`, `delta` payload AND
+    `tenure_override` event with the year-count delta and
     overrides the value on the returned Profile (so salary's years>=10 gate
     cannot be misled by LLM variance on `[YEAR] - [YEAR]` patterns).
 
@@ -447,8 +455,8 @@ async def test_tenure_override_event_emitted(monkeypatch: pytest.MonkeyPatch) ->
     # Override event fired with documented payload.
     override = [e for e in events if e["event"] == "tenure_override" and e["stage"] == "extract"]
     assert override, f"expected tenure_override event, got {events!r}"
-    assert override[0]["llm"] == 7
-    assert override[0]["deterministic"] == 10
+    assert "llm" not in override[0]
+    assert "deterministic" not in override[0]
     assert override[0]["delta"] == 3
 
 
@@ -542,10 +550,11 @@ async def test_tenure_override_skipped_when_no_deterministic(
 
     monkeypatch.setattr(LLMClient, "complete_json", _fake_complete_json)
 
-    redacted = RedactedCV(
-        text=f"Senior Engineer\n{_UNIQUE_EXP_QUOTE}.\n",
-        audit_log=[],
-    )  # default None
+    redacted = redact(
+        f"Work Experience\nSenior Engineer\n2020 - 2023\n{_UNIQUE_EXP_QUOTE}.\n"
+        "Engineer\n2017-01 - 2018-06\n"
+    )
+    assert isinstance(redacted, RedactedCV)
 
     events: list[dict[str, Any]] = []
     with subscribe(events.append):
@@ -682,6 +691,77 @@ async def test_extract_role_recovery_preserves_cv_order_over_peak_seniority(
     assert result.seniority_band == "staff"
     assert result.is_management is False
     assert result.role_normalization_source == "market_token"
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("title", "source", "is_embedded"),
+    [
+        ("Senior Data Scientist", "2018 - 2024 Senior Data Scientist, Acme", False),
+        ("Head of Data", "Acme, Head of Data, 2018 - 2024", False),
+        ("Head of Data", "• Head of Data, ACME", False),
+        ("Head of Data", "Position: Head of Data", False),
+        ("Head of Data", "Jan Novák – Head of Data", False),
+        ("Data Scientist", "[NAME] | Data Scientist | Prague", False),
+        ("Data Scientist", "Worked as a Data Scientist at Acme since 2020", False),
+        ("Engineering Manager", "ACME | Engineering Manager | 2018 - present", False),
+        ("Head of Data", "Reported to the Head of Data", True),
+        ("Head of Data", "Reporting directly to the Head of Data on weekly results", True),
+        ("Head of Data", "Head of Data, Acme\nReported to the Head of Data", False),
+        ("Head of Data", "Reported to the Head of Data; promoted to Head of Data", False),
+        ("Reported to the Head of Data", "Head of Data, Acme", True),
+    ],
+)
+def test_embedded_title_requires_reporting_context(
+    title: str, source: str, is_embedded: bool
+) -> None:
+    source_lines = [_evidence_key(line) for line in source.splitlines()]
+    assert _is_embedded_title(title, source_lines) is is_embedded
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("detected_role", "reported_role"),
+    [
+        ("Head of Data", "Head of Data"),
+        ("Reported to the Head of Data", "Reported to the Head of Data"),
+        ("Data Scientist", "Head of Data"),
+    ],
+)
+async def test_extract_does_not_promote_reporting_line_to_title(
+    monkeypatch: pytest.MonkeyPatch, detected_role: str, reported_role: str
+) -> None:
+    reporting_quote = "Reported to the Head of Data during weekly planning meetings"
+    current_quote = "Data Scientist built retention models for a product team"
+    redacted = RedactedCV(
+        text=f"## Experience\n- {reporting_quote}\n{current_quote}\n",
+        audit_log=[],
+    )
+    profile = Profile(
+        skills=[],
+        experience=[
+            ProfileItem(text=reported_role, anchor=Anchor(quote=reporting_quote)),
+            ProfileItem(text="Data Scientist", anchor=Anchor(quote=current_quote)),
+        ],
+        education=[],
+        soft_signals=[],
+        detected_role=detected_role,
+        detected_location="Prague",
+        detected_years_experience=8,
+    )
+
+    async def fake_complete_json(self: LLMClient, **kwargs: Any) -> Profile:
+        return profile
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(LLMClient, "complete_json", fake_complete_json)
+
+    result = await extract_profile(redacted)
+
+    assert isinstance(result, Profile)
+    assert result.canonical_role == "data scientist"
+    assert result.seniority_band == "senior"
+    assert result.is_management is False
 
 
 # ---------- T38 low-evidence gate -------------------------------------------

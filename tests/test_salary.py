@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -134,7 +135,7 @@ async def test_estimate_salary_marks_unknown_geography_as_market_blind(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ddg_results = [
-        {"href": "https://example.com/a", "body": "Senior data scientist USD salary"},
+        {"href": "https://example.com/a", "body": "Senior data scientist median pay USD 165k"},
         {"href": "https://example.com/b", "body": "Data science compensation USD"},
     ]
     _patch_ddgs(monkeypatch, MagicMock(return_value=ddg_results))
@@ -146,7 +147,7 @@ async def test_estimate_salary_marks_unknown_geography_as_market_blind(
         sources=[
             Source(
                 url="https://example.com/a",  # type: ignore[arg-type]
-                snippet="Senior data scientist USD salary",
+                snippet="Senior data scientist median pay USD 165k",
                 domain="example.com",
             )
         ],
@@ -405,7 +406,9 @@ async def test_estimate_salary_survives_single_query_failure(
     search_evt = next(e for e in events if e["event"] == "salary_search")
     assert search_evt["failed_queries"] == 1
     failures_evt = next(e for e in events if e["event"] == "query_failures")
-    assert failures_evt["failures"][0]["exc_type"] == "RuntimeError"
+    assert failures_evt["count"] == 1
+    assert failures_evt["exc_types"] == ["RuntimeError"]
+    assert bad_query not in json.dumps(failures_evt)
 
 
 @pytest.mark.fast
@@ -430,6 +433,39 @@ async def test_estimate_salary_total_search_timeout_returns_stage_failure(
     search_evt = next(e for e in events if e["event"] == "salary_search")
     assert search_evt["reason"] == "total_timeout"
     assert search_evt["timeout_s"] == 0.1
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("cancel_search", [False, True])
+async def test_search_keeps_completed_queries_and_cancels_pending(
+    monkeypatch: pytest.MonkeyPatch, cancel_search: bool
+) -> None:
+    monkeypatch.setenv("GANDER_SALARY_SEARCH_TOTAL_TIMEOUT_S", "0.1")
+    slow_started = asyncio.Event()
+    slow_cancelled = asyncio.Event()
+
+    async def fake_to_thread(func: Any, query: str, timeout_s: float) -> list[dict[str, str]]:
+        if query == "slow":
+            slow_started.set()
+            try:
+                await asyncio.Future[None]()
+            finally:
+                slow_cancelled.set()
+        return [{"href": f"https://example.com/{query}", "body": "Median salary 95k"}]
+
+    monkeypatch.setattr(salary_mod.asyncio, "to_thread", fake_to_thread)
+    task = asyncio.create_task(
+        salary_mod.search(["first", "slow", "last"], country="US", currency_hint="USD")
+    )
+    await slow_started.wait()
+    if cancel_search:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        sources = await task
+        assert [source.url.path for source in sources] == ["/first", "/last"]
+    assert slow_cancelled.is_set()
 
 
 @pytest.mark.fast
@@ -491,7 +527,7 @@ async def test_estimate_salary_caps_inflated_junior_czk_month_range(
     ddg_results = [
         {
             "href": "https://www.platy.cz/platy/ekonomika-finance-ucetnictvi/analytik-dat",
-            "body": "Analytik dat salary survey data for Czech Republic.",
+            "body": "Analytik dat salary survey data starts at 65,000 CZK/month.",
         },
         {
             "href": "https://www.profesia.cz/prace/junior-data-analyst",
@@ -509,7 +545,7 @@ async def test_estimate_salary_caps_inflated_junior_czk_month_range(
         sources=[
             Source(
                 url="https://www.platy.cz/platy/ekonomika-finance-ucetnictvi/analytik-dat",  # type: ignore[arg-type]
-                snippet="Analytik dat salary survey data for Czech Republic.",
+                snippet="Analytik dat salary survey data starts at 65,000 CZK/month.",
                 domain="www.platy.cz",
             )
         ],
@@ -537,7 +573,7 @@ async def test_estimate_salary_caps_inflated_junior_czk_month_range(
     done_evt = next(e for e in events if e["event"] == "done" and e["stage"] == "salary")
     assert isinstance(done_evt["duration_ms"], int)
     assert done_evt["duration_ms"] >= 0
-    assert done_evt["currency"] == "CZK"
+    assert "currency" not in done_evt
     assert done_evt["period"] == "month"
 
 
@@ -698,6 +734,81 @@ async def test_estimate_salary_replaces_llm_snippets_with_input_snippets(
     assert surviving_domains == {"www.platy.cz", "www.profesia.cz"}
     assert "FAKE SNIPPET — model invented this text" not in surviving_snippets
     assert "malicious-impostor.example" not in surviving_domains
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("snippet", "low", "high", "accepted"),
+    [
+        ("€3,500 per month", 80_000, 120_000, True),
+        ("PLN 8 500 brutto miesięcznie", 80_000, 120_000, True),
+        ("$25 per hour", 80_000, 120_000, True),
+        ("£13.50 an hour", 80_000, 120_000, True),
+        ("CZK95,000 per month", 80_000, 120_000, True),
+        ("$82,000.", 80_000, 120_000, True),
+        ("£32,000.", 80_000, 120_000, True),
+        ("3.500–4.500 €", 80_000, 120_000, True),
+        ("45 000 Kč", 80_000, 120_000, True),
+        ("95 000 Kc/mes", 80_000, 120_000, True),
+        ("35 000,- Kč", 80_000, 120_000, True),
+        ("1.2 mil. Kč", 80_000, 120_000, True),
+        ("50-70 tis. Kč", 80_000, 120_000, True),
+        ("月給25万円", 80_000, 120_000, True),
+        ("$120k - $150k", 80_000, 120_000, True),
+        ("90k-110k", 80_000, 120_000, True),
+        ("8M-12M JPY", 80_000, 120_000, True),
+        ("₡950", 80_000, 120_000, True),
+        ("PHP 80 per hour", 80_000, 120_000, True),
+        ("Market report without a pay figure", 80_000, 120_000, False),
+        ("15,000 jobs available", 80_000, 120_000, False),
+        ("12,345 company reviews", 80_000, 120_000, False),
+        ("50,000 respondents", 80_000, 120_000, False),
+        ("Browse 2m job listings", 80_000, 120_000, False),
+        ("Salary guide 2025", 80_000, 120_000, False),
+        ("PHP 8 developer", 80_000, 120_000, False),
+        ("Median pay 95k", -100, -50, False),
+        ("Median pay 95k", 0, 120_000, False),
+    ],
+)
+async def test_estimate_salary_requires_pay_evidence_and_positive_range(
+    monkeypatch: pytest.MonkeyPatch, snippet: str, low: int, high: int, accepted: bool
+) -> None:
+    _patch_ddgs(
+        monkeypatch,
+        MagicMock(
+            return_value=[
+                {"href": "https://example.com/cited", "body": snippet},
+                {"href": "https://example.org/uncited", "body": "Median pay 95k"},
+            ]
+        ),
+    )
+
+    async def fake_complete_json(self: LLMClient, **kwargs: Any) -> Any:
+        return SalaryEstimate(
+            low=low,
+            high=high,
+            currency="CZK",
+            period="month",
+            sources=[
+                Source(
+                    url="https://example.com/cited",
+                    snippet="Model says pay is 95k",
+                    domain="example.com",
+                )
+            ],
+            reasoning="estimated range",
+        )
+
+    monkeypatch.setattr(LLMClient, "complete_json", fake_complete_json)
+
+    result = await estimate_salary(_cz_profile())
+
+    if accepted:
+        assert isinstance(result, SalaryEstimate)
+        assert result.sources[0].snippet == snippet
+    else:
+        assert isinstance(result, StageFailure)
+        assert result.user_message == "Insufficient market data for this profile"
 
 
 @pytest.mark.fast
@@ -1111,7 +1222,8 @@ async def test_estimate_salary_rejects_malformed_iso_currency(
     assert isinstance(result, StageFailure)
     failure_evt = next(e for e in events if e["event"] == "stage_failure")
     assert failure_evt["reason"] == "invalid_currency_shape"
-    assert failure_evt["currency"] == "EURO"
+    assert failure_evt["currency_len"] == 4
+    assert "EURO" not in json.dumps(failure_evt)
 
 
 @pytest.mark.fast
@@ -1158,7 +1270,7 @@ async def test_estimate_salary_emits_period_mismatch_warning_without_failing(
 ) -> None:
     """Period hint disagreement is a soft signal, not a stage failure (T46)."""
     ddg_results = [
-        {"href": "https://levels.fyi/x", "body": "SF DS comp"},
+        {"href": "https://levels.fyi/x", "body": "SF DS comp 15k-25k USD monthly"},
         {"href": "https://glassdoor.com/y", "body": "SF DS comp"},
     ]
     _patch_ddgs(monkeypatch, MagicMock(return_value=ddg_results))
@@ -1172,7 +1284,7 @@ async def test_estimate_salary_emits_period_mismatch_warning_without_failing(
         sources=[
             Source(
                 url="https://levels.fyi/x",  # type: ignore[arg-type]
-                snippet="SF DS comp",
+                snippet="SF DS comp 15k-25k USD monthly",
                 domain="levels.fyi",
             ),
         ],
@@ -1190,10 +1302,10 @@ async def test_estimate_salary_emits_period_mismatch_warning_without_failing(
 
     assert isinstance(result, SalaryEstimate), result
     mismatch = next(e for e in events if e["event"] == "period_mismatch")
-    assert mismatch["currency"] == "USD"
+    assert "currency" not in mismatch
     assert mismatch["period"] == "month"
     assert mismatch["expected_period"] == "year"
-    assert mismatch["country"] == "US"
+    assert "country" not in mismatch
 
 
 @pytest.mark.fast
@@ -1227,12 +1339,10 @@ async def test_search_preserves_live_order_outside_cz(
 
 
 @pytest.mark.fast
-async def test_salary_search_event_includes_country_and_tld_histogram(
+async def test_salary_search_event_keeps_tld_histogram_without_country(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T46 telemetry contract: salary_search must carry country / currency_hint /
-    sources_per_tld so we can observe live-search behavior per market without
-    curating per-country tables."""
+    """Keep the aggregate source counts without logging the candidate's country."""
     raw_results = [
         {"href": "https://doda.jp/career/ds", "body": "Tokyo DS"},
         {"href": "https://en.indeed.jp/x", "body": "Tokyo DS"},
@@ -1253,7 +1363,7 @@ async def test_salary_search_event_includes_country_and_tld_histogram(
         )
 
     search_evt = next(e for e in events if e["event"] == "salary_search")
-    assert search_evt["country"] == "JP"
+    assert "country" not in search_evt
     assert search_evt["currency_hint"] == "JPY"
     assert search_evt["sources_per_tld"] == {".jp": 2, ".com": 1}
 

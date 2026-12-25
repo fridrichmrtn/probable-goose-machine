@@ -130,8 +130,9 @@ def _render_step_b(
     )
 
 
-def _low_fallback_rationale(
+def _fallback_rationale(
     *,
+    final_tier: Literal["Low", "Medium", "High"],
     salary_tier: Literal["Low", "Medium", "High"],
     low: int,
     high: int,
@@ -139,6 +140,8 @@ def _low_fallback_rationale(
     period: Literal["month", "year"],
     cv_quality: CVQualitySignals,
 ) -> str:
+    if final_tier != "Low":
+        return f"Confidence in this estimate is {final_tier}. A detailed rationale is unavailable."
     if salary_tier == "Low":
         return _LOW_FALLBACK_RATIONALE
     return (
@@ -187,7 +190,7 @@ async def judge(
             return StageFailure(
                 stage="confidence",
                 user_message=_FAILURE_MSG,
-                debug_detail=f"{type(exc).__name__}: {exc}",
+                debug_detail=type(exc).__name__,
             )
         if not isinstance(tier_obj, _TierOnly):
             emit(
@@ -244,6 +247,7 @@ async def judge(
         step_b_user = _render_step_b(
             salary_tier, final_tier, cv_floor, cv_quality, low, high, currency, period
         )
+        regenerated = False
         try:
             rationale = await client.complete_text(
                 system=_STEP_B_PROMPT,
@@ -252,7 +256,6 @@ async def judge(
                 temperature=0.0,
                 max_tokens=256,
             )
-            regenerated = False
             low_regex = _RATIONALE_LOW_REGEX if salary_tier == "Low" else _CV_FLOOR_LOW_REGEX
             if final_tier == "Low" and not low_regex.search(rationale):
                 emit(
@@ -284,26 +287,26 @@ async def judge(
                         "confidence_low_fallback_used",
                         reason="regenerate_failed",
                     )
-                    rationale = _low_fallback_rationale(
-                        salary_tier=salary_tier,
-                        low=low,
-                        high=high,
-                        currency=currency,
-                        period=period,
-                        cv_quality=cv_quality,
-                    )
+                    rationale = ""
         except Exception as exc:
             emit(
                 "confidence",
-                "stage_failure",
+                "confidence_step_b_fallback_used",
                 reason="step_b_llm_error",
                 exc_type=type(exc).__name__,
                 duration_ms=_ms(),
             )
-            return StageFailure(
-                stage="confidence",
-                user_message=_FAILURE_MSG,
-                debug_detail=f"{type(exc).__name__}: {exc}",
+            rationale = ""
+
+        if not isinstance(rationale, str) or not rationale.strip():
+            rationale = _fallback_rationale(
+                final_tier=final_tier,
+                salary_tier=salary_tier,
+                low=low,
+                high=high,
+                currency=currency,
+                period=period,
+                cv_quality=cv_quality,
             )
 
         emit(

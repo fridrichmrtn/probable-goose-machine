@@ -148,7 +148,6 @@ def verify_quote(quote: str, source: str, *, section: str | None = None) -> bool
             obs.emit(
                 obs.current_stage.get(),
                 "verify_section_miss",
-                section=section,
                 fallback="whole_cv",
             )
             haystack = source
@@ -332,7 +331,7 @@ def drop_unverified(
                     continue
         kept.append(item)
     if missing_claim:
-        _emit_claim_attr_missing(claim_attr, missing_claim)
+        _emit_claim_attr_missing(missing_claim)
     return kept, len(items) - len(kept)
 
 
@@ -348,7 +347,7 @@ def _emit_claim_mismatch(claim: str, quote: str, jaccard: float | None) -> None:
     )
 
 
-def _emit_claim_attr_missing(claim_attr: str | None, count: int) -> None:
+def _emit_claim_attr_missing(count: int) -> None:
     """Warn that `count` items lacked the requested `claim_attr` (count only).
 
     A silent skip hides a wrong `claim_attr` wiring; this makes the degradation
@@ -357,7 +356,6 @@ def _emit_claim_attr_missing(claim_attr: str | None, count: int) -> None:
     obs.emit(
         obs.current_stage.get(),
         "verify_claim_attr_missing",
-        claim_attr=claim_attr,
         count=count,
     )
 
@@ -479,7 +477,7 @@ async def drop_unverified_compat(
         kept_lists[field] = kept
 
     if missing_claim:
-        _emit_claim_attr_missing(claim_attr, missing_claim)
+        _emit_claim_attr_missing(missing_claim)
     obs.emit(
         obs.current_stage.get(),
         "verify_compat",

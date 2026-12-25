@@ -74,7 +74,6 @@ _CASCADE_PROFILE_FAILED: dict[StageName, str] = {
 _CONFIDENCE_NO_SALARY_RATIONALE = "Insufficient market data. See salary block."
 _GROWTH_NO_BASELINE = f"{GROWTH_CASCADE_PREFIX} scoring or salary baseline."
 _GROWTH_NEEDS_SCORE = f"{GROWTH_CASCADE_PREFIX} scoring; salary baseline alone is insufficient."
-_GROWTH_NEEDS_SALARY = f"{GROWTH_CASCADE_PREFIX} salary baseline; scoring alone is insufficient."
 
 
 @dataclass
@@ -207,13 +206,11 @@ async def run(file_bytes: bytes, filename: str) -> AsyncIterator[Report]:
     # carries no CV content, so it is safe to log (see test_privacy_obs).
     run_id = str(uuid.uuid4())
     with obs.run_scope(run_id), obs.subscribe(_make_accumulator(state)):
-        # Emit only the suffix, never the raw filename: CV filenames embed
-        # candidate names ("Jane Smith CV.pdf"), which would defeat the
-        # no-PII-in-obs posture.
+        suffix = Path(filename).suffix.lower()
         obs.emit(
             None,
             "pipeline_start",
-            filename_suffix=Path(filename).suffix.lower(),
+            filename_suffix=suffix if suffix in {".pdf", ".docx", ".doc"} else "unsupported",
             bytes=len(file_bytes),
         )
 
@@ -309,7 +306,6 @@ async def run(file_bytes: bytes, filename: str) -> AsyncIterator[Report]:
                             None,
                             "pipeline_warn",
                             reason="unknown_stagefailure",
-                            result_stage=result.stage,
                         )
                 yield state.snapshot()
         finally:
@@ -354,22 +350,25 @@ async def run(file_bytes: bytes, filename: str) -> AsyncIterator[Report]:
             )
 
         async def _run_growth() -> tuple[StageName, object]:
-            # Decision A (T15 plan): growth requires BOTH score AND salary. If
-            # either upstream failed we cascade; only the all-green path calls T13.
             score_block = state.score
             salary_block = state.salary
-            if isinstance(score_block, Score) and isinstance(salary_block, SalaryEstimate):
-                mid = (salary_block.low + salary_block.high) // 2
-                ccy = salary_block.currency
-                market_name = resolve_market(profile).country_name
-                return "growth", await plan_growth(
-                    redacted, profile, score_block, mid, ccy, market_name=market_name
-                )
-            if not isinstance(score_block, Score) and not isinstance(salary_block, SalaryEstimate):
-                return "growth", _cascade_failure("growth", _GROWTH_NO_BASELINE)
             if not isinstance(score_block, Score):
-                return "growth", _cascade_failure("growth", _GROWTH_NEEDS_SCORE)
-            return "growth", _cascade_failure("growth", _GROWTH_NEEDS_SALARY)
+                reason = (
+                    _GROWTH_NEEDS_SCORE
+                    if isinstance(salary_block, SalaryEstimate)
+                    else _GROWTH_NO_BASELINE
+                )
+                return "growth", _cascade_failure("growth", reason)
+
+            market = resolve_market(profile)
+            mid = None
+            currency = market.currency
+            if isinstance(salary_block, SalaryEstimate):
+                mid = (salary_block.low + salary_block.high) // 2
+                currency = salary_block.currency
+            return "growth", await plan_growth(
+                redacted, profile, score_block, mid, currency, market_name=market.country_name
+            )
 
         state.statuses["confidence"] = "running"
         state.statuses["growth"] = "running"

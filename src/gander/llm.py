@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
 from gander import obs
@@ -240,6 +240,10 @@ def _remaining_timeout_s(deadline: float) -> float:
     if remaining <= 0:
         raise TimeoutError("LLM call timed out")
     return remaining
+
+
+class LLMProviderError(RuntimeError):
+    """A provider request failed after model fallback."""
 
 
 class LLMClient:
@@ -557,13 +561,16 @@ class LLMClient:
         """
         self._resolve_provider("vision")
         resolved_timeout_s = _vision_timeout_s() if timeout_s is None else timeout_s
-        return await self._complete_openrouter_vision_text(
-            image_bytes=image_bytes,
-            prompt=prompt,
-            mime_type=mime_type,
-            timeout_s=resolved_timeout_s,
-            max_tokens=max_tokens,
-        )
+        try:
+            return await self._complete_openrouter_vision_text(
+                image_bytes=image_bytes,
+                prompt=prompt,
+                mime_type=mime_type,
+                timeout_s=resolved_timeout_s,
+                max_tokens=max_tokens,
+            )
+        except APIError as exc:
+            raise LLMProviderError(type(exc).__name__) from None
 
     async def _complete_openrouter_vision_text(
         self,
@@ -773,6 +780,8 @@ class LLMClient:
         if max_tokens is not None:
             openrouter_kwargs["max_tokens"] = max_tokens
         response_o = await client_o.chat.completions.create(**openrouter_kwargs)
+        if not response_o.choices:
+            raise LLMProviderError("empty_vision_choices")
         choice_o = response_o.choices[0]
         text_o = choice_o.message.content or ""
         if os.environ.get("OPENROUTER_STRIP_THINK") == "1":

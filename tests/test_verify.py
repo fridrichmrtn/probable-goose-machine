@@ -213,7 +213,7 @@ def test_verify_section_miss_event_emitted() -> None:
             is True
         )
     miss = next(e for e in events if e["event"] == "verify_section_miss")
-    assert miss["section"] == "references"
+    assert "section" not in miss
     assert miss["fallback"] == "whole_cv"
     # Called outside any stage_boundary → current_stage default is None.
     assert miss["stage"] is None

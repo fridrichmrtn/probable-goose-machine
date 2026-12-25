@@ -95,9 +95,9 @@ of 14.9s and 18.3s. Later work moved the runtime to OpenRouter/Gemini so the
 same pipeline can run Gemini/Claude-family model slugs without per-provider
 SDK branches.
 
-DuckDuckGo/DDGS is deliberately used instead of a paid search API. It keeps the
+The `ddgs` package is deliberately used instead of a paid search API. It keeps the
 reviewer setup at zero accounts beyond the LLM key, and it makes the salary
-stage easy to run locally. The cost is real: DDG can rate-limit or return thin
+stage easy to run locally. The cost is real: search engines can rate-limit or return thin
 results. The salary stage fails closed when fewer than two usable sources
 survive, and T37 tracks deterministic DDG cassettes for the live suite.
 
@@ -158,12 +158,15 @@ boots fully self-hosted. One caveat: a PDF still goes through vision ingest by
 default, which needs the key — set `GANDER_PDF_INGEST_MODE=text` (deterministic
 local extraction, below) to run PDFs keyless too.
 
-By default, PDF pages are rendered to images and uploaded unredacted to
-OpenRouter/Gemini for transcription. DOCX files use deterministic local text
+By default, OpenRouter receives redacted CV text from both PDF and DOCX uploads
+for analysis. PDF pages are rendered to images and uploaded unredacted to
+OpenRouter for transcription. DOCX files use deterministic local text
 extraction unless `GANDER_DOCX_INGEST_MODE=llm` is set. Setting
 `GANDER_DOCX_INGEST_MODE=llm` also uploads unredacted DOCX text to the
-configured LLM provider. Uploaded files are deleted from the server within an
-hour.
+configured LLM provider. Salary searches send the detected role and market to
+web search engines via `ddgs` (Brave, DuckDuckGo, Yahoo and Mojeek by default).
+Queries may also include the detected city.
+Uploaded files are deleted from the server within an hour.
 
 To avoid PDF vision upload and use deterministic local PDF text extraction
 instead:

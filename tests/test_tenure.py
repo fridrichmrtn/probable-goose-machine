@@ -25,8 +25,12 @@ def _freeze_today(monkeypatch: pytest.MonkeyPatch) -> None:
         # Single ranges, EN + CZ.
         ("Sept 2015 - Jan 2026", 10),
         ("September 2015 - January 2026", 10),
+        ("December\n2014 - November\n2019", 5),
         ("ledna 2017 - ledna 2021", 4),
         ("2015 - 2023", 8),
+        ("01/2012 - 06/2018", 6),
+        ("12/2010 - 11/2018", 8),
+        ("03.2015 - 05.2020", 5),
         ("října 2015 - Present", 10),  # Oct 2015 - May 2026 = 10y7m -> 10
         ("January 2018 – Present", 8),  # Jan 2018 - May 2026 = 8y4m -> 8
         # Bare year to present.
@@ -64,8 +68,21 @@ def test_gaps_are_not_counted() -> None:
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(
+    ("text", "years"),
+    [
+        ("Jan 2015 to Mar 2020", 5),
+        ("Role A: 2015 - 2020\nRole B: 2022 - 2025\nGrew revenue from 2016 to 2019", 8),
+    ],
+)
+def test_to_separator_counts_like_dash(text: str, years: int) -> None:
+    assert compute_years(text) == years
+
+
+@pytest.mark.fast
 def test_returns_none_when_no_parseable_range() -> None:
     assert compute_years("No dates here, just prose about projects.") is None
+    assert compute_years("2015" + " " * 20_000 + "x") is None
 
 
 @pytest.mark.fast
@@ -123,6 +140,65 @@ def test_education_section_excluded_from_tenure() -> None:
     )
     # Work section alone: 2020-01 → 2023-01 = 3y. Education adds 6y if leaked.
     assert compute_years(text) == 3
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("heading", ["# Work History:\n", ""])
+def test_education_does_not_count_with_work_history_or_no_heading(heading: str) -> None:
+    text = f"{heading}Engineer\n2020 - 2023\n## Education\n### University\n2010 - 2016\n"
+    assert compute_years(text) == 3
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "education_heading",
+    [
+        "EDUCATION AND TRAINING",
+        "VZDĚLÁNÍ A KURZY",
+        "Education & Certifications",
+        "Education / Training",
+    ],
+)
+@pytest.mark.parametrize("work_heading", ["Work Experience", "Experience and Projects", ""])
+def test_tenure_uses_first_part_of_short_combined_headings(
+    education_heading: str, work_heading: str
+) -> None:
+    job = "Analyst 2016 - 2021"
+    text = f"{job}\n## {education_heading}\nMSc 2010 - 2015"
+    if work_heading:
+        text = f"## {work_heading}\n{text}"
+        assert tenure.work_experience_slice(text) == job
+    assert compute_years(text) == 5
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("work_text", "years"),
+    [
+        pytest.param(
+            "Teacher 2010 - 2020\nEducation and Training Officer\nCity Council 2000 - 2010",
+            20,
+            id="job-title-between-jobs",
+        ),
+        pytest.param("Education and training manager\nAcme 2010 - 2020", 10, id="first-job-title"),
+        pytest.param(
+            "Acme 2010 - 2020\nSkills and tools used daily\nBeta 2000 - 2010",
+            20,
+            id="work-description-between-jobs",
+        ),
+    ],
+)
+def test_tenure_keeps_work_after_heading_like_lines(work_text: str, years: int) -> None:
+    assert compute_years(f"## Work Experience\n{work_text}") == years
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "unparsed",
+    ["2017-01 - 2018-06", "01/2017 - 16/2018", "2017 -", "2017 - ongoing", "02/17 - 06/18"],
+)
+def test_unparsed_work_range_invalidates_partial_tenure(unparsed: str) -> None:
+    assert compute_years(f"Work Experience\n2020 - 2023\n{unparsed}\n") is None
 
 
 @pytest.mark.fast

@@ -7,8 +7,9 @@ are masked, so L3 (extract) does not have to infer tenure from `[YEAR] - [YEAR]`
 patterns (PRD §4.7 + R7 in T28).
 
 The parser is bilingual (CZ + EN month names) and recognises the common Czech
-"present" variants (`nyní`, `současnost`, `dosud`, ...). When no parseable range
-is found, returns `None` and the downstream consumer keeps the LLM's value.
+"present" variants (`nyní`, `současnost`, `dosud`, ...). When there are no
+ranges or parsing would yield a partial total, the downstream consumer keeps
+the LLM's value.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from typing import Final
+
+from gander.sections import NORMALIZED_SECTION_NAMES, section_name_candidates
 
 # EN months: full + short. Stored lowercased.
 _EN_MONTHS: Final[dict[str, int]] = {
@@ -101,20 +104,11 @@ _DASH: Final = r"[-–—]"
 # count tenure inside this section so education ranges (`2010 - 2014`),
 # personal-project dates, and hobby timelines don't inflate the override.
 # Stored accent-stripped + lowercased; matched against a normalised view.
-_WORK_SECTION_ALIASES: Final[frozenset[str]] = frozenset(
-    {
-        "work experience",
-        "experience",
-        "professional experience",
-        "employment",
-        "employment history",
-        "career",
-        "career history",
-        "pracovni zkusenosti",
-        "zkusenosti",
-        "praxe",
-        "zamestnani",
-    }
+_ACADEMIC_SECTION_ALIASES = section_name_candidates("academic experience")
+_WORK_SECTION_ALIASES: Final[frozenset[str]] = (
+    section_name_candidates("experience")
+    | _ACADEMIC_SECTION_ALIASES
+    | {"employment", "employment history", "career", "career history", "zamestnani"}
 )
 
 # Heading-like cues that end the work-experience section. Any line whose
@@ -160,15 +154,19 @@ _NON_WORK_SECTION_ALIASES: Final[frozenset[str]] = frozenset(
 _MONTH_ALT: Final = "|".join(sorted(_MONTHS.keys(), key=len, reverse=True))
 _PRESENT_ALT: Final = "|".join(sorted(_PRESENT_TOKENS, key=len, reverse=True))
 
-# Endpoint shapes (matched against the normalized — lowercase, accent-stripped —
-# text). Order matters: "month year" must beat "bare year" so we don't strip
-# the month name and lose its information.
-_ENDPOINT_PATTERN: Final = (
-    rf"(?:(?:{_MONTH_ALT})\s+{_YEAR_RE}"
-    rf"|{_YEAR_RE}"
-    rf"|(?:{_PRESENT_ALT}))"
+# Match date-like ranges before validating endpoints. Keep full numeric dates
+# together so an unsupported date can't be counted as a bare year.
+_DATE_PATTERN: Final = (
+    rf"(?:(?:{_MONTH_ALT})\.?\s+(?:{_YEAR_RE}|\d{{2}})|(?:\d{{1,2}}[./-]){{1,2}}{_YEAR_RE}"
+    rf"|\d{{1,2}}/\d{{2}}\b|{_YEAR_RE}(?:[./-]\d{{1,2}}\b){{0,2}})"
 )
-_RANGE_RE: Final = re.compile(rf"\b({_ENDPOINT_PATTERN})\s*{_DASH}\s*({_ENDPOINT_PATTERN})\b")
+_RANGE_RE: Final = re.compile(
+    rf"\b({_DATE_PATTERN}|{_PRESENT_ALT})\s*({_DASH}|\bto\b)"
+    rf"(?:\s*({_DATE_PATTERN}|{_PRESENT_ALT}|[^\W\d_]+\.?[ \t]+{_YEAR_RE})\b"
+    rf"|(?:[ \t]+[^\W\d_]+\.?)?[ \t]*(?=$))",
+    re.MULTILINE,
+)
+_EDUCATION_SECTION_ALIASES = section_name_candidates("education")
 
 
 @dataclass(frozen=True)
@@ -197,6 +195,9 @@ def _parse_endpoint(token: str) -> tuple[int, int] | None:
     nlow = token.strip()
     if nlow in _PRESENT_TOKENS:
         return _today_ym()
+    numeric = re.fullmatch(rf"(0?[1-9]|1[0-2])[./]({_YEAR_RE})", nlow)
+    if numeric:
+        return int(numeric[2]), int(numeric[1])
     m = re.match(rf"^(\w+)\s+({_YEAR_RE})$", nlow)
     if m:
         word, year_s = m.group(1), m.group(2)
@@ -209,23 +210,23 @@ def _parse_endpoint(token: str) -> tuple[int, int] | None:
     return None
 
 
-def _iter_intervals(text: str) -> list[_Interval]:
-    """Find all parseable `(endpoint) - (endpoint)` ranges in text."""
+def _iter_intervals(text: str) -> list[_Interval] | None:
+    """Parse the date-like ranges together so an incomplete total can be discarded."""
     today_y, today_m = _today_ym()
     today_months = today_y * 12 + (today_m - 1)
     norm = _normalize(text)
     out: list[_Interval] = []
     for m in _RANGE_RE.finditer(norm):
         left = _parse_endpoint(m.group(1))
-        right = _parse_endpoint(m.group(2))
+        right = _parse_endpoint(m.group(3) or "")
         if left is None or right is None:
-            continue
+            return None
         ly, lm = left
         ry, rm = right
         start_months = ly * 12 + (lm - 1)
         end_months = ry * 12 + (rm - 1)  # last covered month (inclusive)
         if start_months > end_months:
-            continue  # reversed range
+            return None
         # Cap "to present" at today even if the model returns a future-ish year.
         if end_months > today_months:
             end_months = today_months
@@ -244,6 +245,9 @@ def _is_heading_line(stripped_norm: str, aliases: frozenset[str]) -> bool:
     """True iff `stripped_norm` (already lowercased + accent-stripped) names a
     section heading. Accepts trailing `:` and leading `#` markdown markers."""
     candidate = stripped_norm.lstrip("#").strip().rstrip(":").strip()
+    words = candidate.split()
+    if len(words) > 2 and words[-2] in {"and", "a", "&", "/"}:
+        candidate = " ".join(words[:-2])
     return candidate in aliases
 
 
@@ -253,9 +257,7 @@ def work_experience_slice(text: str) -> str | None:
     Walks the lines looking for a heading line whose normalised form matches
     `_WORK_SECTION_ALIASES`. The slice ends at the next heading-like line
     (any of the `_NON_WORK_SECTION_ALIASES`) or at end-of-text. Returns
-    `None` when no work-experience heading is found — the caller should fall
-    back to scanning the full text in that case (preserves behaviour for
-    snippet-shaped inputs that have no section structure).
+    `None` when no work-experience heading is found.
     """
     lines = text.split("\n")
     start_idx: int | None = None
@@ -264,8 +266,11 @@ def work_experience_slice(text: str) -> str | None:
         if not norm:
             continue
         if _is_heading_line(norm, _WORK_SECTION_ALIASES):
-            start_idx = i + 1
-            break
+            if not _is_heading_line(norm, _ACADEMIC_SECTION_ALIASES):
+                start_idx = i + 1
+                break
+            if start_idx is None:
+                start_idx = i + 1
     if start_idx is None:
         return None
     end_idx = len(lines)
@@ -302,15 +307,29 @@ def compute_years(text: str) -> int | None:
 
     Scans only the work-experience section when one is detected, so education
     ranges, personal-project dates, and hobby timelines cannot inflate the
-    override. Falls back to the full text when no work-experience heading is
-    present (snippet-shaped inputs).
+    override. Without a work heading, scans the text outside education sections.
 
-    Returns `None` when no parseable range is found. Overlapping intervals are
-    unioned (not summed); gaps are skipped. Months are floored to whole years.
+    Returns `None` when ranges are absent or a date-like range fails to parse.
+    Overlaps count once, gaps are skipped, and months are floored to whole years.
     """
     scoped = work_experience_slice(text)
-    haystack = scoped if scoped is not None else text
-    intervals = _iter_intervals(haystack)
+    if scoped is None:
+        lines: list[str] = []
+        education_level: int | None = None
+        headings = NORMALIZED_SECTION_NAMES | _NON_WORK_SECTION_ALIASES
+        for line in text.splitlines():
+            norm = _normalize(line).strip()
+            level = len(norm) - len(norm.lstrip("#"))
+            if _is_heading_line(norm, _EDUCATION_SECTION_ALIASES):
+                education_level = level
+            elif education_level is not None and (
+                0 < level <= education_level or _is_heading_line(norm, headings)
+            ):
+                education_level = None
+            if education_level is None:
+                lines.append(line)
+        scoped = "\n".join(lines)
+    intervals = _iter_intervals(scoped)
     if not intervals:
         return None
     months = _union_months(intervals)

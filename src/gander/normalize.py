@@ -28,6 +28,7 @@ from typing import Final, Literal
 from pydantic import BaseModel, Field
 
 from gander import obs
+from gander.verify import _content_tokens
 
 SeniorityBand = Literal["junior", "mid", "senior", "staff", "head", "director"]
 NormalizationSource = Literal[
@@ -47,10 +48,17 @@ class NormalizedRole(BaseModel):
     source: NormalizationSource
 
 
-# Modifier tokens — first hit (longest-first) sets the band.
+# Modifier tokens. Explicit junior markers take precedence over other modifiers.
 _SENIORITY_TOKENS: Final[dict[str, tuple[SeniorityBand, bool]]] = {
     "junior": ("junior", False),
     "jr": ("junior", False),
+    "intern": ("junior", False),
+    "trainee": ("junior", False),
+    "internship": ("junior", False),
+    "stazista": ("junior", False),
+    "stazistka": ("junior", False),
+    "praktikant": ("junior", False),
+    "praktikantka": ("junior", False),
     "senior": ("senior", False),
     "sr": ("senior", False),
     "staff": ("staff", False),
@@ -92,7 +100,9 @@ _BAND_RANK: Final[dict[SeniorityBand, int]] = {
 }
 _RANK_TO_BAND: Final[dict[int, SeniorityBand]] = {rank: band for band, rank in _BAND_RANK.items()}
 
-_SORTED_SENIORITY_TOKENS: Final = sorted(_SENIORITY_TOKENS.items(), key=lambda kv: -len(kv[0]))
+_SORTED_SENIORITY_TOKENS: Final = sorted(
+    _SENIORITY_TOKENS.items(), key=lambda kv: (kv[1][0] != "junior", -len(kv[0]))
+)
 _MANAGEMENT_TOKENS: Final[frozenset[str]] = frozenset(
     token for token, (_band, is_mgmt) in _SENIORITY_TOKENS.items() if is_mgmt
 )
@@ -116,7 +126,13 @@ def _classify(text: str) -> tuple[SeniorityBand, bool] | None:
     """Map a role string to `(band, is_management)` via market tokens, or `None`."""
     n = _norm(text)
     for token, (band, mgmt) in _SORTED_SENIORITY_TOKENS:
-        if re.search(rf"\b{re.escape(token)}\b", n):
+        for match in re.finditer(rf"\b{re.escape(token)}\b", n):
+            if (
+                band == "junior"
+                and token not in {"junior", "jr"}
+                and _has_management_token(n[match.end() :])
+            ):
+                continue
             return band, mgmt
     if _ROLE_TOKEN_RE.search(n):
         return "mid", False
@@ -229,25 +245,18 @@ def _has_management_token(text: str) -> bool:
     return any(re.search(rf"\b{re.escape(token)}\b", n) for token in _MANAGEMENT_TOKENS)
 
 
-def _has_management_evidence(experience_titles: list[str]) -> bool:
-    """True when a title-shaped prior role carries a management token.
-
-    Restricted to title-shaped prefix candidates — the same gate canonical-role
-    recovery uses — so unrelated prose that merely *mentions* another person's
-    title (e.g. "Partnered with the Head of Sales on forecasting dashboards")
-    does not lift an IC's band. Within a title-shaped candidate it scans all
-    management tokens directly (see `_has_management_token`), so a compound
-    IC/manager title still registers. Level reflects the candidate's own
-    demonstrated management history; the canonical title stays the conservative
-    current role.
-
-    Residual edge: a short title-shaped phrase that names someone else's role
-    (e.g. "Reported to the Head of Data") still counts — far narrower than the
-    prior raw-prose scan, and bounded at the `staff` floor.
-    """
+def _has_management_evidence(role: str, experience_titles: list[str]) -> bool:
+    """Match current and prior management titles by five-letter content word stems."""
+    role_stems = {word[:5] for word in _content_tokens(role) - _SENIORITY_TOKENS.keys()}
     for title in experience_titles:
         for candidate in _title_prefix_candidates(title):
-            if _is_title_shaped_candidate(candidate) and _has_management_token(candidate):
+            if (
+                _is_title_shaped_candidate(candidate)
+                and _has_management_token(candidate)
+                and not role_stems.isdisjoint(
+                    word[:5] for word in _content_tokens(candidate) - _SENIORITY_TOKENS.keys()
+                )
+            ):
                 return True
     return False
 
@@ -268,16 +277,15 @@ def _tenure_floor_rank(years: int) -> int:
 def _apply_seniority_floor(
     role: NormalizedRole, years: int, experience_titles: list[str]
 ) -> NormalizedRole:
-    """Floor `seniority_band` by tenure + leadership history. Raise only.
-
-    Never lowers the band and never touches `canonical_role` or `is_management`.
-    A long-tenured IC (years>=8) with management history in the CV is lifted to
-    the top IC band (`staff`) — capped there, so demonstrated leadership benches
-    an IC at staff rather than claiming a current head/director title. Management
-    current-roles are untouched; their band already reflects their seniority.
-    """
+    """Floor experienced roles by tenure and raise ICs with related leadership to staff."""
+    if role.seniority_band == "junior":
+        return role
     rank = max(_BAND_RANK[role.seniority_band], _tenure_floor_rank(years))
-    if not role.is_management and years >= 8 and _has_management_evidence(experience_titles):
+    if (
+        not role.is_management
+        and years >= 8
+        and _has_management_evidence(role.canonical_role, experience_titles)
+    ):
         rank = max(rank, _BAND_RANK["staff"])
     if rank == _BAND_RANK[role.seniority_band]:
         return role
@@ -289,8 +297,6 @@ def _emit_normalized(detected: str, result: NormalizedRole) -> None:
         obs.emit(
             "extract",
             "role_normalized",
-            detected=detected,
-            canonical=result.canonical_role,
             seniority=result.seniority_band,
             source=result.source,
         )
@@ -335,7 +341,7 @@ def normalize_role(
         band, mgmt = direct
         detected_rank = seniority_rank(detected)
         recovered = _recover_current_title(experience_titles)
-        if recovered is not None and detected_rank <= seniority_rank("data scientist"):
+        if band == "mid" and recovered is not None:
             title, recovered_band, recovered_mgmt = recovered
             if seniority_rank(title) > detected_rank:
                 result = NormalizedRole(
@@ -353,11 +359,17 @@ def normalize_role(
         )
         return _finalize(detected_role, result, years, experience_titles)
 
-    if denylisted or tagline:
-        recovered = _recover_from_titles(experience_titles)
+    if not detected or denylisted or tagline:
+        recovered = (
+            _recover_current_title(experience_titles)
+            if not detected
+            else _recover_from_titles(experience_titles)
+        )
         if recovered is not None:
             title, band, mgmt = recovered
-            source: NormalizationSource = "named_headline" if denylisted else "tagline_shape"
+            source: NormalizationSource = "experience_recovery"
+            if denylisted or tagline:
+                source = "named_headline" if denylisted else "tagline_shape"
             result = NormalizedRole(
                 canonical_role=title.lower(),
                 seniority_band=band,
@@ -373,9 +385,7 @@ def normalize_role(
         source="unrecognized",
     )
     floored = _apply_seniority_floor(result, years, experience_titles)
-    obs.emit(
-        "extract", "role_unrecognized", detected=detected_role, fallback=floored.seniority_band
-    )
+    obs.emit("extract", "role_unrecognized", fallback=floored.seniority_band)
     return floored
 
 
@@ -470,8 +480,6 @@ async def normalize_role_with_llm_fallback(
     obs.emit(
         "extract",
         "role_normalized",
-        detected=detected_role,
-        canonical=llm_result.canonical_role,
         seniority=llm_result.seniority_band,
         source="llm_fallback",
     )

@@ -11,7 +11,8 @@ import os
 
 os.environ.setdefault("GANDER_SKIP_ENV_CHECK", "1")
 
-from pathlib import Path  # noqa: E402  (import after the env flag is set)
+from collections.abc import AsyncIterator  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 import app  # noqa: E402
 import pytest  # noqa: E402
@@ -61,3 +62,23 @@ def test_uploads_are_swept_within_the_promised_hour() -> None:
     # that just missed the age cut-off and waits one more sweep.
     frequency, age = app.demo.delete_cache
     assert 0 < frequency + age <= 3600
+
+
+async def test_failed_profile_replaces_working_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    upload = tmp_path / "cv.pdf"
+    upload.write_bytes(b"stub upload")
+    message = "Could not generate this section reliably"
+
+    async def failed_pipeline(file_bytes: bytes, filename: str) -> AsyncIterator[app.Report]:
+        yield app._initial_report()
+        yield app._read_error_report(message)
+
+    monkeypatch.setattr(app, "pipeline_run", failed_pipeline)
+    updates = [update async for update in app.handle(str(upload))]
+
+    assert "Generating report…" in updates[1][1]["value"]
+    assert message in updates[-2][1]["value"]
+    assert updates[-1][2]["visible"] is False
+    assert updates[-1][3]["visible"] is False

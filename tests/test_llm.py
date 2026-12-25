@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -14,6 +16,7 @@ from gander.llm import (
     _OPENROUTER_ROUTES,
     MODEL_PRICES,
     LLMClient,
+    LLMProviderError,
     LogicalModel,
     _strip_think,
     check_env,
@@ -699,6 +702,30 @@ async def test_openrouter_complete_vision_text_uses_image_url_and_telemetry(
     assert llm_event["provider"] == "openrouter"
     assert llm_event["model"] == "google/gemini-3.1-flash-lite"
     assert llm_event["usd_cost"] == 0.00042
+
+
+@pytest.mark.fast
+async def test_vision_telemetry_logs_provider_finish_reason() -> None:
+    client, fake_completions = _client_with_fake_chat("openrouter")
+    fake_completions.finish_reason = "MAX_TOKENS"
+    events: list[dict[str, Any]] = []
+
+    with subscribe(events.append):
+        await client.complete_vision_text(image_bytes=b"fake image", prompt="Transcribe.")
+
+    llm_event = next(e for e in events if e["event"] == "llm_call")
+    assert llm_event["finish_reason"] == "MAX_TOKENS"
+
+
+@pytest.mark.fast
+async def test_vision_empty_choices_raises_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, fake_completions = _client_with_fake_chat("openrouter")
+    monkeypatch.setattr(
+        fake_completions, "create", AsyncMock(return_value=SimpleNamespace(choices=[]))
+    )
+
+    with pytest.raises(LLMProviderError):
+        await client.complete_vision_text(image_bytes=b"fake image", prompt="Transcribe.")
 
 
 @pytest.mark.fast
