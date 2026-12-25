@@ -54,3 +54,10 @@ def test_write_report_md_survives_unlinkable_previous(monkeypatch: pytest.Monkey
         assert Path(path).read_text(encoding="utf-8") == "body"
     finally:
         Path(path).unlink(missing_ok=True)
+
+
+def test_uploads_are_swept_within_the_promised_hour() -> None:
+    # The page says "Uploads are deleted within an hour": worst case is a file
+    # that just missed the age cut-off and waits one more sweep.
+    frequency, age = app.demo.delete_cache
+    assert 0 < frequency + age <= 3600
