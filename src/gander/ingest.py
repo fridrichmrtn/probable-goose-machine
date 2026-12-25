@@ -13,11 +13,12 @@ import fitz  # type: ignore[import-untyped]
 import httpx
 import pdfplumber
 import pypdf
+from docx.text.paragraph import Paragraph
 
 from gander import obs
 from gander.config import env_float, env_int
 from gander.errors import StageFailure, stage_boundary
-from gander.llm import get_client
+from gander.llm import LLMProviderError, get_client
 from gander.sections import NORMALIZED_SECTION_NAMES, SECTION_NAMES, normalize_section_name
 
 SCANNED_MSG = "This appears to be a scanned PDF. Text-based PDFs and DOCX are required."
@@ -216,19 +217,11 @@ def _is_all_caps_header(s: str) -> bool:
     return has_letter
 
 
-def _section_repair_aliases() -> tuple[str, ...]:
-    aliases: set[str] = set()
-    for name in SECTION_NAMES:
-        aliases.add(name[:1].upper() + name[1:])
-        aliases.add(" ".join(part[:1].upper() + part[1:] for part in name.split(" ")))
-        aliases.add(name.upper())
-    return tuple(sorted(aliases, key=len, reverse=True))
-
-
 _INLINE_SECTION_RE = re.compile(
     r"(?<![#\w])("
-    + "|".join(re.escape(alias) for alias in _section_repair_aliases())
-    + r")(?=\s|:|$)"
+    + "|".join(re.escape(name) for name in sorted(SECTION_NAMES, key=len, reverse=True))
+    + r")(?:(\s*:)|(?=\s|$))",
+    re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ž]+", re.UNICODE)
 
@@ -242,6 +235,8 @@ async def extract_text(file_bytes: bytes, filename: str) -> str | StageFailure:
     """
     t0 = time.perf_counter()
     suffix = Path(filename).suffix.lower()
+    if suffix not in {".pdf", ".docx", ".doc"}:
+        suffix = "unsupported"
     obs.emit("ingest", "start", filename_suffix=suffix, size_bytes=len(file_bytes))
 
     def _ms() -> int:
@@ -284,6 +279,11 @@ async def extract_text(file_bytes: bytes, filename: str) -> str | StageFailure:
                     stage="ingest",
                     user_message=VISION_BUDGET_MSG,
                     debug_detail=exc.reason,
+                )
+            except LLMProviderError:
+                obs.emit("ingest", "rejected", reason="api_error", duration_ms=_ms())
+                return StageFailure(
+                    stage="ingest", user_message="Could not generate this section reliably"
                 )
             except Exception as exc:
                 obs.emit("ingest", "rejected", reason="corrupt", duration_ms=_ms())
@@ -358,17 +358,23 @@ async def _extract_pdf(file_bytes: bytes, *, mode: str | None = None) -> str:
             )
             return text
         raise
-    except _IngestLLMReject as exc:
-        obs.emit("ingest", "ingest_llm_fallback", file_type="pdf", reason=exc.reason)
-    except (httpx.HTTPError, RuntimeError, TimeoutError, ValueError) as exc:
+    except (_IngestLLMReject, httpx.HTTPError, RuntimeError, TimeoutError, ValueError) as exc:
         obs.emit(
             "ingest",
             "ingest_llm_fallback",
             file_type="pdf",
-            reason="api_error",
+            reason=exc.reason if isinstance(exc, _IngestLLMReject) else "api_error",
             exc_type=type(exc).__name__,
         )
-    return await asyncio.to_thread(_extract_pdf_text, file_bytes)
+        try:
+            text = await asyncio.to_thread(_extract_pdf_text, file_bytes)
+        except Exception:
+            if isinstance(exc, LLMProviderError):
+                raise exc from None
+            raise
+        if isinstance(exc, LLMProviderError) and len(text.strip()) < MIN_TEXT_CHARS:
+            raise
+        return text
 
 
 async def _extract_docx(file_bytes: bytes, *, mode: str | None = None) -> str:
@@ -381,7 +387,6 @@ async def _extract_docx(file_bytes: bytes, *, mode: str | None = None) -> str:
 
     try:
         candidate = await _normalize_docx_with_llm(deterministic)
-        candidate = _repair_inline_section_breaks(candidate)
         _validate_docx_llm_candidate(deterministic, candidate)
         obs.emit(
             "ingest",
@@ -447,11 +452,13 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
 
 def _extract_docx_text(file_bytes: bytes) -> str:
     document = docx.Document(BytesIO(file_bytes))
-    parts: list[str] = [p.text for p in document.paragraphs]
-    for table in document.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                parts.append(cell.text)
+    parts: list[str] = []
+    for block in document.iter_inner_content():
+        if isinstance(block, Paragraph):
+            parts.append(block.text)
+        else:
+            for row in block.rows:
+                parts.extend(cell.text for cell in row.cells)
     return "\n".join(parts)
 
 
@@ -586,16 +593,16 @@ async def _extract_pdf_vlm(file_bytes: bytes) -> str:
             tasks = [tg.create_task(_transcribe(i, png)) for i, png in enumerate(pages)]
     except* (_IngestLLMReject, httpx.HTTPError, RuntimeError, TimeoutError, ValueError) as eg:
         # TaskGroup cancels still-running siblings before re-raising; surface the
-        # first leaf exception so callers see the same single-exception contract
-        # the pre-parallel serial loop used to deliver.
-        leaf: BaseException = eg.exceptions[0]
+        # first leaf exception, preferring provider failures so a text-poor PDF
+        # still gets the right message when another page returned no transcript.
+        group = eg.subgroup(LLMProviderError) or eg
+        leaf: BaseException = group.exceptions[0]
         while isinstance(leaf, BaseExceptionGroup):
             leaf = leaf.exceptions[0]
         raise leaf from eg
     transcripts = [t.result() for t in tasks]
 
     transcript = "\n[PAGE_BREAK]\n".join(transcripts)
-    transcript = _repair_inline_section_breaks(transcript)
     _validate_pdf_vlm_candidate(transcript)
     obs.emit("ingest", "ingest_vlm_done", chars=len(transcript), pages=len(transcripts))
     return transcript
@@ -700,25 +707,24 @@ def _repair_inline_section_line(line: str) -> str:
     stripped = line.strip()
     if not stripped or stripped.startswith("##"):
         return line
-    matches = list(_INLINE_SECTION_RE.finditer(line))
-    if not matches:
-        return line
-
+    matches = [match for match in _INLINE_SECTION_RE.finditer(line) if match[1][0].isupper()]
+    # Multiple distinct labels suggest a collapsed line when colons are absent.
+    colonless_headings = {normalize_section_name(match[1]) for match in matches if match[2] is None}
     parts: list[str] = []
     cursor = 0
     for match in matches:
+        heading, colon = match.groups()
+        if colon is None and len(colonless_headings) < 2:
+            continue
         prefix = line[cursor : match.start()].strip()
         if prefix:
             parts.append(prefix)
-        heading = match.group(1).strip()
         cursor = match.end()
-        if cursor < len(line) and line[cursor] == ":":
-            cursor += 1
         parts.append(heading)
     suffix = line[cursor:].strip()
     if suffix:
         parts.append(suffix)
-    return "\n".join(parts)
+    return "\n".join(parts) if len(parts) > 1 else line
 
 
 def _looks_like_section_header(line: str) -> bool:
@@ -744,7 +750,7 @@ def _looks_like_section_header(line: str) -> bool:
 
 
 def _annotate_sections(text: str) -> str:
-    lines = text.split("\n")
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: list[str] = []
     for i, line in enumerate(lines):
         if _looks_like_section_header(line):

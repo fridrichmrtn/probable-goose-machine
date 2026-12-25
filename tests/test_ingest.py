@@ -6,7 +6,10 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import docx
+import httpx
 import pytest
+from openai import APIConnectionError
 
 from gander import ingest
 from gander.errors import StageFailure
@@ -32,9 +35,7 @@ def _deterministic_ingest(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _docx_bytes(paragraphs: list[str]) -> bytes:
-    import docx as _docx
-
-    document = _docx.Document()
+    document = docx.Document()
     for paragraph in paragraphs:
         document.add_paragraph(paragraph)
     buf = BytesIO()
@@ -58,10 +59,18 @@ def _pdf_bytes(pages: list[list[str]]) -> bytes:
 
 @pytest.mark.fast
 async def test_unknown_extension_returns_format_failure() -> None:
-    result = await extract_text(b"hello", "notes.txt")
+    events: list[dict[str, Any]] = []
+    with subscribe(events.append):
+        result = await extract_text(b"hello", "cv.jane-doe-prague")
+
     assert isinstance(result, StageFailure)
     assert result.stage == "ingest"
     assert result.user_message == UNKNOWN_MSG
+    assert next(event for event in events if event["event"] == "start")["filename_suffix"] == (
+        "unsupported"
+    )
+    assert "jane-doe-prague" not in repr(events)
+    assert "jane-doe-prague" not in (result.debug_detail or "")
 
 
 @pytest.mark.fast
@@ -216,6 +225,9 @@ async def test_pdf_vlm_ingest_renders_pages_and_joins_transcripts(
     assert "Data Scientist with 5 years building churn models" in result
     assert "Led customer churn model" in result
     assert "## Summary" in result
+    assert "## Skills" in result
+    assert "## Experience" in result
+    assert "## Education" in result
 
 
 @pytest.mark.fast
@@ -510,32 +522,66 @@ async def test_pdf_vlm_cancels_siblings_on_first_failure(
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize("text_fallback", ["text", "no-text", "parser-error"])
 async def test_pdf_vlm_failure_falls_back_to_deterministic_text(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, text_fallback: str
 ) -> None:
     monkeypatch.setenv("GANDER_INGEST_MODE", "vision")
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-stub")
     deterministic_phrase = "Deterministic fallback phrase for a text PDF with enough content"
-    pdf_bytes = _pdf_bytes(
-        [
-            [
-                "Summary",
-                deterministic_phrase,
-                "Experience includes Python SQL data quality monitoring and forecasting.",
-                "Education CVUT FIT Prague MSc Informatics completed in 2021.",
-            ]
-        ]
+    pdf_lines = (
+        ["Summary", deterministic_phrase, "Built forecasting models and monitored their quality."]
+        if text_fallback == "text"
+        else ["CV"]
     )
+    pdf_bytes = _pdf_bytes([pdf_lines])
+    private_error_detail = "provider message containing private CV text"
 
-    async def _raise_vlm(self: LLMClient, **_kwargs: object) -> str:
-        raise RuntimeError("synthetic VLM outage")
+    async def _raise_vlm(self: LLMClient, *_args: object) -> str:
+        raise APIConnectionError(
+            message=private_error_detail, request=httpx.Request("POST", "https://example.test")
+        )
 
-    monkeypatch.setattr(LLMClient, "complete_vision_text", _raise_vlm)
+    monkeypatch.setattr(LLMClient, "_chat_vision_text", _raise_vlm)
 
-    result = await extract_text(pdf_bytes, "cv.pdf")
+    def _raise_parser_error(_file_bytes: bytes) -> str:
+        raise ValueError("synthetic parser error")
 
-    assert isinstance(result, str)
-    assert deterministic_phrase in result
+    if text_fallback == "parser-error":
+        monkeypatch.setattr(ingest, "_extract_pdf_text", _raise_parser_error)
+
+    events: list[dict[str, Any]] = []
+    with subscribe(events.append):
+        result = await extract_text(pdf_bytes, "cv.pdf")
+
+    if text_fallback == "text":
+        assert isinstance(result, str)
+        assert deterministic_phrase in result
+    else:
+        assert isinstance(result, StageFailure)
+        assert result.user_message == "Could not generate this section reliably"
+        assert private_error_detail not in (result.debug_detail or "")
+    assert private_error_detail not in repr(events)
+    assert deterministic_phrase not in repr(events)
+
+
+@pytest.mark.fast
+async def test_pdf_vlm_cancellation_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GANDER_INGEST_MODE", "vision")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-stub")
+    started = asyncio.Event()
+
+    async def _wait_for_cancellation(self: LLMClient, *_args: object) -> str:
+        started.set()
+        await asyncio.Future()
+        raise AssertionError("transcription should have been cancelled")
+
+    monkeypatch.setattr(LLMClient, "_chat_vision_text", _wait_for_cancellation)
+    task = asyncio.create_task(extract_text(_pdf_bytes([["CV"]]), "cv.pdf"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.fast
@@ -547,7 +593,7 @@ async def test_docx_text_llm_normalizes_transcript(
     source = [
         "Summary Data Scientist with Python SQL LightGBM monitoring and dashboards.",
         "Pracovní zkušenosti Vedla model odchodu zákazníků pro Česko v října 2024.",
-        "Vzdělání ČVUT FIT Datová věda září 2019 června 2021.",
+        "Vzdělání: ČVUT FIT Datová věda září 2019 června 2021.",
     ]
 
     async def _fake_text(
@@ -595,6 +641,40 @@ async def test_docx_file_mode_text_skips_llm_normalization(
 
     assert isinstance(result, str)
     assert "Owned fraud model lifecycle for synthetic finance platform" in result
+
+
+@pytest.mark.fast
+async def test_docx_preserves_paragraph_and_table_order() -> None:
+    document = docx.Document()
+    document.add_paragraph("Experience")
+    table = document.add_table(rows=1, cols=1)
+    table.cell(0, 0).text = "Built quality checks and maintained data pipelines."
+    document.add_paragraph("Education")
+    document.add_paragraph("Completed a degree in applied statistics.")
+    buffer = BytesIO()
+    document.save(buffer)
+
+    result = await extract_text(buffer.getvalue(), "cv.docx")
+
+    assert isinstance(result, str)
+    assert "## Experience\nExperience\nBuilt quality checks" in result
+    assert result.index("Built quality checks") < result.index("## Education")
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("suffix", ["docx", "pdf"])
+async def test_text_ingest_recovers_inline_section_headings(suffix: str) -> None:
+    paragraphs = [
+        "Experience: Analyst at Acme 2015 - 2020, maintaining business reports and data models.",
+        "Education: Charles University, 2005 - 2010",
+    ]
+    data = _docx_bytes(paragraphs) if suffix == "docx" else _pdf_bytes([paragraphs])
+
+    result = await extract_text(data, f"cv.{suffix}")
+
+    assert isinstance(result, str)
+    assert "## Experience\nExperience\nAnalyst at Acme 2015 - 2020" in result
+    assert "## Education\nEducation\nCharles University, 2005 - 2010" in result
 
 
 @pytest.mark.fast
@@ -738,6 +818,21 @@ def test_repair_inline_section_breaks_for_collapsed_vlm_text() -> None:
     assert "\nVzdělání\nČVUT FIT" in repaired
     assert "## Pracovní zkušenosti" in annotated
     assert "## Vzdělání" in annotated
+
+
+@pytest.mark.fast
+def test_repair_inline_section_breaks_leaves_sentences_intact() -> None:
+    sentences = (
+        "Led the Education Technology team.\n"
+        "Experience with Python and SQL.\n"
+        "Odborné Vzdělání v oblasti zdravotnictví.\n"
+        "- Key projects: CRM rollout\n"
+        "- Programming languages: Python and SQL\n"
+        "Managed projects: delivered a migration.\n"
+        "Improved employee education: ran workshops.\n"
+        "Experience with Python improved the EXPERIENCE of our analysts."
+    )
+    assert _repair_inline_section_breaks(sentences) == sentences
 
 
 @pytest.mark.fast
@@ -896,9 +991,12 @@ def test_inline_languages_list_not_promoted() -> None:
 async def test_observability_emits_start_and_done_for_docx_fixture() -> None:
     data = _docx_bytes(
         [
-            "Summary Senior Data Scientist with Python SQL LightGBM monitoring dashboards.",
-            "Experience Owned fraud model lifecycle for synthetic finance platform.",
-            "Education CVUT FIT Prague MSc Informatics 2021.",
+            "Summary",
+            "Senior Data Scientist with Python SQL LightGBM monitoring dashboards.",
+            "Experience",
+            "Owned fraud model lifecycle for synthetic finance platform.",
+            "Education",
+            "CVUT FIT Prague MSc Informatics 2021.",
         ]
     )
     events: list[dict[str, Any]] = []

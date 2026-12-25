@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from pydantic import ValidationError
 from gander.config import env_float, env_int
 from gander.errors import StageFailure, stage_boundary
 from gander.llm import get_client
-from gander.market import country_to_currency, currency_to_period, resolve_market
+from gander.market import _COUNTRY_INFO, country_to_currency, currency_to_period, resolve_market
 from gander.obs import emit
 from gander.schemas import Profile, SalaryEstimate, Source
 
@@ -68,6 +69,22 @@ _SALARY_DOMAIN_PRIORITY: tuple[str, ...] = (
 )
 
 _ISO_4217_SHAPE = re.compile(r"^[A-Z]{3}$")
+
+_CURRENCY_CODES = "|".join(sorted({code for code, _ in _COUNTRY_INFO.values()}))
+_LOCAL_CURRENCY = r"(?:K[cč]|zł|kr|Ft)"
+_AMOUNT_GROUP = r"(?:[.,]\d+|[ \u00a0\u202f]\d{3})"
+_PAY_AMOUNT = rf"\d+{_AMOUNT_GROUP}*"
+_ISO_PAY_AMOUNT = rf"(?:\d{{2,}}|\d{_AMOUNT_GROUP}){_AMOUNT_GROUP}*"
+_PAY_SCALE = r"(?:[kKmM万]|mil\.|tis\.)"
+_BEFORE_CURRENCY = rf"(?:\s*{_PAY_SCALE})?\s*(?:,-\s*)?"
+_PAY_FIGURE_RE = re.compile(
+    rf"(?:[$円]|(?<!\w){_LOCAL_CURRENCY})\s*(?:{_PAY_SCALE}\s*)?{_PAY_AMOUNT}"
+    rf"|(?<!\d){_PAY_AMOUNT}{_BEFORE_CURRENCY}(?:[$円]|{_LOCAL_CURRENCY}(?!\w))"
+    rf"|(?<!\w)(?:{_CURRENCY_CODES})\s*(?:{_PAY_SCALE}\s*)?{_ISO_PAY_AMOUNT}"
+    rf"|(?<!\d){_ISO_PAY_AMOUNT}{_BEFORE_CURRENCY}(?:{_CURRENCY_CODES})(?!\w)"
+    rf"|(?<!\w){_PAY_AMOUNT}\s*[kK](?!\w)"
+)
+
 
 # Process-wide search cache: identical queries within the TTL reuse the prior
 # results instead of re-hitting DDG (rate-limit pressure on a shared Space IP).
@@ -333,11 +350,10 @@ async def search(
     """
     search_backends = _salary_search_backends()
     raw_results: list[dict[str, Any]] = []
-    failed_queries: list[dict[str, str]] = []
     total_timeout_s = _salary_search_total_timeout_s()
     deadline = time.perf_counter() + total_timeout_s
 
-    async def _run_query(query: str) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
+    async def _run_query(query: str) -> tuple[list[dict[str, Any]], str | None]:
         try:
             timeout_s = min(
                 float(_salary_search_timeout_s()), _remaining_search_timeout_s(deadline)
@@ -348,36 +364,24 @@ async def search(
             # while the others succeed. Treat single-query failures as expected
             # and continue; only collapse to StageFailure if <2 sources survive
             # in aggregate.
-            return [], {"query": query, "exc_type": type(exc).__name__}
+            return [], type(exc).__name__
 
     # build_queries caps fan-out at five today. If that grows, add a small
     # semaphore here before DDG starts rate-limiting one runner IP.
-    try:
-        gathered = await asyncio.wait_for(
-            asyncio.gather(*(_run_query(q) for q in queries)),
-            timeout=total_timeout_s,
-        )
-    except TimeoutError as exc:
-        emit(
-            "salary",
-            "salary_search",
-            n_queries=len(queries),
-            raw_results=0,
-            candidate_sources=0,
-            dedup_results=0,
-            dropped_invalid_url=0,
-            failed_queries=len(queries),
-            search_backends=search_backends,
-            query_max_results=_SALARY_SEARCH_MAX_RESULTS,
-            country=country,
-            currency_hint=currency_hint,
-            sources_per_tld={},
-            timeout_s=total_timeout_s,
-            reason="total_timeout",
-        )
-        raise RuntimeError(f"{_INSUFFICIENT_DATA_MSG} (search timeout)") from exc
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(_run_query(query)) for query in queries]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=total_timeout_s)
+            for task in pending:
+                task.cancel()
+        else:
+            pending = set()
 
-    for results, failure in gathered:
+    failed_queries = [TimeoutError.__name__] * len(pending)
+    for task in tasks:
+        if task in pending:
+            continue
+        results, failure = task.result()
         raw_results.extend(results)
         if failure is not None:
             failed_queries.append(failure)
@@ -411,16 +415,20 @@ async def search(
         failed_queries=len(failed_queries),
         search_backends=search_backends,
         query_max_results=_SALARY_SEARCH_MAX_RESULTS,
-        country=country,
         currency_hint=currency_hint,
         sources_per_tld=_tld_histogram(sources),
+        timeout_s=total_timeout_s,
+        timed_out_queries=len(pending),
+        reason="total_timeout" if pending else None,
     )
+    types = sorted(set(failed_queries))
     if failed_queries:
-        emit("salary", "query_failures", failures=failed_queries)
+        emit("salary", "query_failures", count=len(failed_queries), exc_types=types)
 
     if len(sources) < 2:
+        if pending:
+            raise RuntimeError(f"{_INSUFFICIENT_DATA_MSG} (search timeout)")
         if failed_queries:
-            types = sorted({fq["exc_type"] for fq in failed_queries})
             # RatelimitException has no subclasses and ddgs raises it directly,
             # so the recorded class name identifies it exactly.
             if types == [RatelimitException.__name__]:
@@ -429,6 +437,12 @@ async def search(
         raise RuntimeError(_INSUFFICIENT_DATA_MSG)
 
     return sources
+
+
+def _has_pay_figure(snippet: str) -> bool:
+    # Give all Unicode currency symbols the same marker for the amount check.
+    normalized = "".join("$" if unicodedata.category(char) == "Sc" else char for char in snippet)
+    return _PAY_FIGURE_RE.search(normalized) is not None
 
 
 async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
@@ -515,7 +529,7 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
             return StageFailure(
                 stage="salary",
                 user_message=_INSUFFICIENT_DATA_MSG,
-                debug_detail=f"{type(exc).__name__}: {exc}",
+                debug_detail=type(exc).__name__,
             )
         if not isinstance(estimate, SalaryEstimate):
             emit(
@@ -569,7 +583,7 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
             return StageFailure(
                 stage="salary",
                 user_message=_INSUFFICIENT_DATA_MSG,
-                debug_detail=f"model_urls={[str(s.url) for s in estimate.sources]}",
+                debug_detail=f"returned={len(estimate.sources)}",
             )
         # ISO-4217 shape only. The pre-T46 `{CZK, EUR, USD}` whitelist
         # actively rejected legitimate non-CZ-leaning outputs (JPY, GBP, CHF,
@@ -580,13 +594,13 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
                 "salary",
                 "stage_failure",
                 reason="invalid_currency_shape",
-                currency=estimate.currency,
+                currency_len=len(estimate.currency),
                 duration_ms=_ms(),
             )
             return StageFailure(
                 stage="salary",
                 user_message=_INSUFFICIENT_DATA_MSG,
-                debug_detail=f"currency={estimate.currency!r}",
+                debug_detail=f"currency_len={len(estimate.currency)}",
             )
         # Per-currency period hint: warn but accept. The snippets win — per-
         # currency caps and stricter invariants wait for empirical telemetry.
@@ -595,12 +609,10 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
             emit(
                 "salary",
                 "period_mismatch",
-                currency=estimate.currency,
                 period=estimate.period,
                 expected_period=expected_period,
-                country=country,
             )
-        if estimate.low >= estimate.high:
+        if not 0 < estimate.low < estimate.high:
             emit(
                 "salary",
                 "stage_failure",
@@ -614,6 +626,18 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
                 user_message=_INSUFFICIENT_DATA_MSG,
                 debug_detail=f"low={estimate.low} high={estimate.high}",
             )
+        if not any(_has_pay_figure(source.snippet) for source in kept):
+            emit(
+                "salary",
+                "stage_failure",
+                reason="no_pay_figures",
+                n_sources=len(kept),
+                duration_ms=_ms(),
+            )
+            return StageFailure(
+                stage="salary",
+                user_message=_INSUFFICIENT_DATA_MSG,
+            )
 
         verified = estimate.model_copy(update={"sources": kept})
         emit(
@@ -621,19 +645,14 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
             "salary_estimate",
             low=verified.low,
             high=verified.high,
-            currency=verified.currency,
             period=verified.period,
             n_sources=len(verified.sources),
-            country=country,
-            currency_hint=currency_hint,
         )
         emit(
             "salary",
             "done",
             duration_ms=_ms(),
             n_sources=len(verified.sources),
-            country=country,
-            currency=verified.currency,
             period=verified.period,
         )
         return verified

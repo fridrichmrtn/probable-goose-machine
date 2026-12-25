@@ -20,7 +20,7 @@ from gander import obs
 from gander.errors import StageFailure, stage_boundary
 from gander.ingest import LOW_EVIDENCE_MSG
 from gander.llm import LLMClient, get_client
-from gander.normalize import normalize_role_with_llm_fallback
+from gander.normalize import _title_prefix_candidates, normalize_role_with_llm_fallback
 from gander.schemas import Anchor, Profile, ProfileItem, RedactedCV
 from gander.verify import CompatJudge, drop_unverified_compat, verify_quote
 
@@ -84,6 +84,8 @@ _SOFT_SIGNAL_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 _HEADER_PREFIX = "#"
 _BULLET_PREFIXES = ("- ", "* ", "• ", "· ")
+_REPORTING_TO_PATTERN = r"\breport(?:s|ed|ing)? (?:directly )?to (?:(?:the|a) )?"
+_REPORTING_TO_SUFFIX = re.compile(rf"{_REPORTING_TO_PATTERN}\Z")
 
 
 def _compile_needle(needle: str) -> re.Pattern[str]:
@@ -126,6 +128,22 @@ def _quote_source_index(source: str, quote: str) -> int:
     needle = unicodedata.normalize("NFC", quote).casefold()
     idx = haystack.find(needle)
     return idx if idx >= 0 else len(haystack)
+
+
+def _is_embedded_title(summary: str, source_lines: list[str]) -> bool:
+    """Identify a reporting summary or a title mentioned only as a supervisor."""
+    if re.match(_REPORTING_TO_PATTERN, _evidence_key(_strip_bullet(summary))):
+        return True
+    found = False
+    for candidate in _title_prefix_candidates(summary):
+        title = _evidence_key(candidate)
+        pattern = re.compile(rf"(?<!\w){re.escape(title)}(?!\w)")
+        for line in source_lines:
+            for match in pattern.finditer(line):
+                if not _REPORTING_TO_SUFFIX.search(line[: match.start()]):
+                    return False
+                found = True
+    return found
 
 
 def _strip_bullet(line: str) -> str:
@@ -224,7 +242,6 @@ def _salvage_missing_profile_evidence(kept_lists: dict[str, list[ProfileItem]], 
             "extract",
             "evidence_salvaged",
             field=field,
-            section=item.anchor.section,
             quote_words=len(item.anchor.quote.split()),
         )
     return added
@@ -352,17 +369,10 @@ async def extract_profile(redacted: RedactedCV) -> Profile | StageFailure:
         # decision-changing threshold for the salary gate.
         update: dict[str, object] = dict(kept_lists)
         if redacted.years_experience_deterministic is not None:
-            llm_years = profile.detected_years_experience
             det_years = redacted.years_experience_deterministic
-            delta = abs(det_years - llm_years)
+            delta = abs(det_years - profile.detected_years_experience)
             if delta >= 1:
-                obs.emit(
-                    "extract",
-                    "tenure_override",
-                    llm=llm_years,
-                    deterministic=det_years,
-                    delta=delta,
-                )
+                obs.emit("extract", "tenure_override", delta=delta)
             update["detected_years_experience"] = det_years
 
         # Role normalization (T27, R4/R5). Runs AFTER the tenure override so the
@@ -379,11 +389,18 @@ async def extract_profile(redacted: RedactedCV) -> Profile | StageFailure:
             kept_lists["experience"],
             key=lambda item: _quote_source_index(redacted.text, item.anchor.quote),
         )
-        experience_titles: list[str] = []
-        for item in experience_items:
-            experience_titles.append(item.text)
+        source_lines = [_evidence_key(line.lstrip("# \t")) for line in redacted.text.splitlines()]
+        experience_titles = [
+            item.text
+            for item in experience_items
+            if not _is_embedded_title(item.text, source_lines)
+        ]
+        detected_role = profile.detected_role
+        if _is_embedded_title(detected_role, source_lines):
+            detected_role = ""
+            update["detected_role"] = detected_role
         normalized = await normalize_role_with_llm_fallback(
-            profile.detected_role, years_for_normalize, experience_titles
+            detected_role, years_for_normalize, experience_titles
         )
         update["canonical_role"] = normalized.canonical_role
         update["seniority_band"] = normalized.seniority_band

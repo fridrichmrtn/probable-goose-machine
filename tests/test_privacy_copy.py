@@ -17,13 +17,16 @@ def test_pdf_ingest_default_and_privacy_copy_are_explicit(
     monkeypatch.delenv("GANDER_PDF_INGEST_MODE", raising=False)
     assert ingest._pdf_ingest_mode() == "vision"
 
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = " ".join((REPO_ROOT / "README.md").read_text(encoding="utf-8").split())
     app_py = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
 
     assert "PDF pages are rendered to images and uploaded unredacted" in readme
     assert "GANDER_DOCX_INGEST_MODE=llm` also uploads unredacted DOCX text" in readme
-    assert "PDFs are uploaded " in app_py
-    assert "to OpenRouter/Gemini as page images for transcription" in app_py
-    assert "DOCX is read " in app_py
-    assert "locally. Salary data is fetched via DuckDuckGo search" in app_py
+    assert "OpenRouter receives redacted CV text from both PDF and DOCX uploads" in readme
+    assert "the detected role and market to web search engines via `ddgs`" in readme
+    assert "Queries may also include the detected city." in readme
+    assert "OpenRouter receives redacted CV text for analysis" in app_py
+    assert "unredacted PDF page images for transcription" in app_py
+    assert "the detected role and market to web search engines for salary data" in app_py
+    assert "Queries may also include the detected city." in app_py
     assert "Uploads are deleted within an hour" in app_py

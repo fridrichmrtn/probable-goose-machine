@@ -79,6 +79,19 @@ def test_source_rubric_three_domains_tight_spread_is_high() -> None:
 
 
 @pytest.mark.fast
+def test_source_rubric_ignores_millions_of_survey_responses() -> None:
+    result = evaluate_source_rubric(
+        [
+            _source("payscale.com", "Based on 1.2M salaries, pay is $85,000"),
+            _source("levels.fyi", "Median pay is $80,000"),
+            _source("glassdoor.com", "Median pay is $90,000"),
+        ]
+    )
+
+    assert result.tier == "High"
+
+
+@pytest.mark.fast
 def test_source_rubric_three_domains_disagreement_is_low() -> None:
     result = evaluate_source_rubric(
         [

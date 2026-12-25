@@ -3,22 +3,14 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel
 
 from gander.errors import StageFailure, stage_boundary
 from gander.llm import get_client
-from gander.obs import emit, subscribe
+from gander.obs import emit
 from gander.schemas import COMPONENT_WEIGHTS, Component, Profile, RedactedCV, Score
 from gander.verify import _section_text, verify_quote
-
-# Per-stage cap on `verify_section_miss` events tolerated before declaring the
-# stage section-blind. Half-plus-one of the 4 components — a CV that loses
-# section restriction on >2 anchors has effectively no section vocabulary, and
-# PRD §4.5's section-restriction signal is gone. Fail closed rather than let
-# the whole-CV fallback silently carry every anchor (T26).
-_SECTION_MISS_CAP = 2
 
 _PROMPT_PATH = Path(__file__).parent / "prompts" / "score.md"
 _SYSTEM_PROMPT = _PROMPT_PATH.read_text(encoding="utf-8")
@@ -117,27 +109,21 @@ def _education_credential_floor(source: str) -> int | None:
 
 def _verify_components(
     raw: _ComponentList, redacted: RedactedCV
-) -> tuple[dict[str, Component], int, int]:
+) -> tuple[dict[str, Component], int]:
     verified: dict[str, Component] = {}
     dropped = 0
-    section_miss_count = 0
+    for comp in raw.components:
+        if comp.name in verified:
+            dropped += 1
+            continue
+        if verify_quote(
+            comp.anchor.quote, redacted.text, section=comp.anchor.section
+        ) or verify_quote(comp.anchor.quote, redacted.text):
+            verified[comp.name] = comp
+        else:
+            dropped += 1
 
-    def _count_section_miss(record: dict[str, Any]) -> None:
-        nonlocal section_miss_count
-        if record.get("event") == "verify_section_miss":
-            section_miss_count += 1
-
-    with subscribe(_count_section_miss):
-        for comp in raw.components:
-            if comp.name in verified:
-                dropped += 1
-                continue
-            if verify_quote(comp.anchor.quote, redacted.text, section=comp.anchor.section):
-                verified[comp.name] = comp
-            else:
-                dropped += 1
-
-    return verified, dropped, section_miss_count
+    return verified, dropped
 
 
 async def score_profile(redacted: RedactedCV, profile: Profile) -> Score | StageFailure:
@@ -157,6 +143,7 @@ async def score_profile(redacted: RedactedCV, profile: Profile) -> Score | Stage
         # working partial score into a hard StageFailure.
         best_verified: dict[str, Component] = {}
         for attempt in range(_SCORE_LOGICAL_MAX_RETRIES + 1):
+            can_finish = "experience" in best_verified
             try:
                 raw = await client.complete_json(
                     system=_SYSTEM_PROMPT,
@@ -170,31 +157,35 @@ async def score_profile(redacted: RedactedCV, profile: Profile) -> Score | Stage
             except Exception as exc:
                 emit(
                     "score",
-                    "stage_failure",
+                    "score_retry_failed" if can_finish else "stage_failure",
                     reason="llm_error",
                     exc_type=type(exc).__name__,
                     duration_ms=_ms(),
                 )
+                if can_finish:
+                    break
                 return StageFailure(
                     stage="score",
                     user_message=_GENERATION_FAILURE_MSG,
-                    debug_detail=f"{type(exc).__name__}: {exc}",
+                    debug_detail=type(exc).__name__,
                 )
             if not isinstance(raw, _ComponentList):
                 emit(
                     "score",
-                    "stage_failure",
+                    "score_retry_failed" if can_finish else "stage_failure",
                     reason="invalid_llm_output",
                     got_type=type(raw).__name__,
                     duration_ms=_ms(),
                 )
+                if can_finish:
+                    break
                 return StageFailure(
                     stage="score",
                     user_message=_GENERATION_FAILURE_MSG,
                     debug_detail=f"complete_json returned {type(raw).__name__}",
                 )
 
-            verified, dropped, section_miss_count = _verify_components(raw, redacted)
+            verified, dropped = _verify_components(raw, redacted)
             for name, comp in verified.items():
                 previous = best_verified.get(name)
                 if previous is None or (
@@ -211,27 +202,6 @@ async def score_profile(redacted: RedactedCV, profile: Profile) -> Score | Stage
                 verified=len(verified),
                 dropped=dropped,
             )
-
-            if section_miss_count > _SECTION_MISS_CAP:
-                duration_ms = _ms()
-                emit("score", "section_blind_fail", miss_count=section_miss_count)
-                emit(
-                    "score",
-                    "stage_failure",
-                    reason="section_blind",
-                    miss_count=section_miss_count,
-                    duration_ms=duration_ms,
-                )
-                return StageFailure(
-                    stage="score",
-                    user_message=(
-                        "Section anchors unavailable on this CV — could not verify "
-                        "scoring components against named sections."
-                    ),
-                    debug_detail=(
-                        f"section_miss_count={section_miss_count} cap={_SECTION_MISS_CAP}"
-                    ),
-                )
 
             missing = required - best_verified.keys()
             if "experience" in missing:
@@ -305,6 +275,7 @@ async def score_profile(redacted: RedactedCV, profile: Profile) -> Score | Stage
         # missing weights silently zero-contribute to `total` (drop-as-zero —
         # see schemas.Score docstring). The renderer surfaces `dropped` in the
         # footer so the reviewer can see what was zero-weighted.
+        missing = required - best_verified.keys()
         score = Score(
             components=[best_verified[name] for name in COMPONENT_WEIGHTS if name in best_verified],
             dropped=sorted(missing),  # type: ignore[arg-type]

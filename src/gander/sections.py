@@ -7,6 +7,7 @@ SECTION_NAMES: frozenset[str] = frozenset(
         # English (existing + new for title-case headers seen in CZ/EN CVs)
         "experience",
         "work experience",
+        "work history",
         "professional experience",
         "education",
         "skills",
@@ -68,6 +69,7 @@ _SECTION_ALIAS_GROUPS: tuple[frozenset[str], ...] = tuple(
         (
             "experience",
             "work experience",
+            "work history",
             "professional experience",
             "pracovní zkušenosti",
             "zkušenosti",

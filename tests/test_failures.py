@@ -141,10 +141,7 @@ def _patch_non_salary_stages(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _score_ok(_r: RedactedCV, _p: Profile) -> Score:
         return _score()
 
-    async def _growth_should_not_run(*_a: Any, **_kw: Any) -> list[GrowthAction]:
-        # Decision A: growth requires both score AND salary. When salary fails,
-        # pipeline cascades growth without calling plan_growth — this stub is
-        # safety-net, not expected path.
+    async def _growth_ok(*_a: Any, **_kw: Any) -> list[GrowthAction]:
         return _growth()
 
     async def _judge_should_not_run(*_a: Any, **_kw: Any) -> Confidence:
@@ -156,7 +153,7 @@ def _patch_non_salary_stages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pipeline, "redact", _redact_ok)
     monkeypatch.setattr(pipeline, "extract_profile", _extract_ok)
     monkeypatch.setattr(pipeline, "score_profile", _score_ok)
-    monkeypatch.setattr(pipeline, "plan_growth", _growth_should_not_run)
+    monkeypatch.setattr(pipeline, "plan_growth", _growth_ok)
     monkeypatch.setattr(pipeline, "judge", _judge_should_not_run)
 
 
@@ -254,8 +251,8 @@ async def test_ddg_returns_empty_short_circuits_salary(
     assert final.confidence.tier == "Low"
     assert "salary" in final.confidence.rationale.lower()
 
-    # Growth cascades because Decision A requires both score AND salary.
-    assert isinstance(final.growth, StageFailure)
+    assert final.growth == _growth()
+    assert final.statuses["growth"] == "done"
 
 
 @pytest.mark.fast

@@ -208,9 +208,11 @@ with gr.Blocks(title="Gander · CV analysis", delete_cache=(600, 3000)) as demo:
         gr.HTML(_HERO_CSS + STYLE + _HERO_HTML)
         file_in = gr.File(file_types=[".pdf", ".docx"], label="Your CV", type="filepath")
         gr.HTML(
-            '<p class="gander-caption">PDF or DOCX, max 10 MB. PDFs are uploaded '
-            "to OpenRouter/Gemini as page images for transcription; DOCX is read "
-            "locally. Salary data is fetched via DuckDuckGo search."
+            '<p class="gander-caption">PDF or DOCX, max 10 MB. '
+            "OpenRouter receives redacted CV text for analysis and "
+            "unredacted PDF page images for transcription. We send "
+            "the detected role and market to web search engines for salary data. "
+            "Queries may also include the detected city."
             '<span class="privacy">Uploads are deleted within an hour.</span></p>'
         )
         with gr.Row(elem_classes=["gander-actions"]):
@@ -292,10 +294,9 @@ with gr.Blocks(title="Gander · CV analysis", delete_cache=(600, 3000)) as demo:
         last_report: Report | None = None
         async for report in pipeline_run(file_bytes, filename):
             last_report = report
-            # render_html short-circuits to a failure callout when profile is still a
-            # StageFailure placeholder; hold a styled "working" block until profile
-            # is a real Profile.
-            if isinstance(report.profile, Profile):
+            # Pending reports can carry a StageFailure placeholder. Use the
+            # tracker status to distinguish it from a completed failure.
+            if isinstance(report.profile, Profile) or report.statuses["profile"] == "failed":
                 body = render_html(report)
             elif report.statuses["profile"] == "running" and not report.redacted_cv_text:
                 body = reading_copy

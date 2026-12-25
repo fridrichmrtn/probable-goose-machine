@@ -324,7 +324,7 @@ def _build_user_message(
     redacted: RedactedCV,
     profile: Profile,
     score: Score,
-    salary_midpoint: int,
+    salary_midpoint: int | None,
     currency: str,
     current_hint: list[str] | None = None,
     closed_hint: list[str] | None = None,
@@ -365,8 +365,7 @@ class _Drop(NamedTuple):
     quote: str | None  # rejected anchor quote (first 120 chars), unverified_anchor only
 
 
-# Caps the rejected anchor quote stored on drop events and _Drop records so a
-# runaway model quote cannot bloat telemetry or the retry prompt.
+# Caps the rejected anchor quote included in the retry prompt.
 _QUOTE_SNIPPET_LIMIT = 120
 
 
@@ -402,7 +401,6 @@ def _filter_actions(
                 "growth_action_dropped",
                 reason="ban_phrase",
                 phrase=banned,
-                what=action.what[:80],
             )
             _record(_Drop(index, action.what, "ban_phrase", banned, None))
             continue
@@ -412,8 +410,6 @@ def _filter_actions(
                 "growth",
                 "growth_action_dropped",
                 reason="softener_phrase",
-                phrase=softener.group(0).lower(),
-                what=action.what[:80],
             )
             _record(_Drop(index, action.what, "softener_phrase", softener.group(0).lower(), None))
             continue
@@ -427,8 +423,6 @@ def _filter_actions(
                 "growth",
                 "growth_action_dropped",
                 reason="unverified_anchor",
-                what=action.what[:80],
-                quote=action.anchor.quote[:_QUOTE_SNIPPET_LIMIT],
             )
             _record(
                 _Drop(
@@ -447,8 +441,6 @@ def _filter_actions(
                 "growth",
                 "growth_action_dropped",
                 reason=reason,
-                what=action.what[:80],
-                detail=detail,
             )
             _record(_Drop(index, action.what, reason, detail, None))
             continue
@@ -511,7 +503,7 @@ async def plan_growth(
     redacted: RedactedCV,
     profile: Profile,
     score: Score,
-    salary_midpoint: int,
+    salary_midpoint: int | None,
     currency: str,
     market_name: str | None = None,
 ) -> list[GrowthAction] | StageFailure:
@@ -574,7 +566,7 @@ async def plan_growth(
                     return StageFailure(
                         stage="growth",
                         user_message=_FAILURE_MSG,
-                        debug_detail=f"{type(exc).__name__}: {exc}",
+                        debug_detail=type(exc).__name__,
                     )
 
                 if not isinstance(raw, _GrowthList):
@@ -686,7 +678,6 @@ async def plan_growth(
                         emit(
                             "growth",
                             "growth_possible_boilerplate",
-                            what=action.what[:80],
                             max_overlap=round(max_overlap, 3),
                         )
             else:
@@ -706,6 +697,6 @@ async def plan_growth(
             return StageFailure(
                 stage="growth",
                 user_message=_FAILURE_MSG,
-                debug_detail=f"{type(exc).__name__}: {exc}",
+                debug_detail=type(exc).__name__,
             )
     return cm.failure  # type: ignore[return-value]

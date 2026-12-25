@@ -695,6 +695,42 @@ async def test_cv_floor_does_not_upgrade_low_to_medium(
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize("tier", ["Low", "High"])
+@pytest.mark.parametrize("response", [RuntimeError("rationale unavailable"), ""])
+async def test_judge_keeps_tier_when_rationale_fails(
+    monkeypatch: pytest.MonkeyPatch, tier: str, response: RuntimeError | str
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-stub")
+
+    async def fake_complete_json(self: LLMClient, **kwargs: Any) -> Any:
+        return _TierOnly(tier=tier, rationale_short="checked sources")
+
+    async def fake_complete_text(self: LLMClient, **kwargs: Any) -> str:
+        if isinstance(response, RuntimeError):
+            raise response
+        return response
+
+    monkeypatch.setattr(LLMClient, "complete_json", fake_complete_json)
+    monkeypatch.setattr(LLMClient, "complete_text", fake_complete_text)
+
+    result = await judge(
+        sources=_sources_three_agreeing(),
+        low=100000,
+        high=200000,
+        currency="CZK",
+        period="month",
+        cv_quality=_clean_cv_quality(),
+    )
+
+    assert isinstance(result, Confidence)
+    assert result.tier == tier
+    if tier == "Low":
+        assert result.rationale == _LOW_FALLBACK_RATIONALE
+    else:
+        assert "High" in result.rationale
+
+
+@pytest.mark.fast
 async def test_judge_returns_stage_failure_when_llm_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

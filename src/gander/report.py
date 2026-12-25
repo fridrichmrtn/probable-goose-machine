@@ -598,9 +598,8 @@ _ABOUT_BANNER_HTML = (
     "well documented to encode demographic bias. Read these results as "
     "<strong>candidate hypotheses to validate, not authoritative judgments.</strong></p>"
     "<ul>"
-    "<li>Identifying details (name, contact info, age-implying dates) are "
-    "redacted before scoring, which evaluates skills, experience, education, "
-    "and role progression.</li>"
+    "<li>PDF pages are sent unredacted to the model provider for transcription. "
+    "Identifying details are redacted from the text before scoring.</li>"
     "<li>Some bias-encoding signals — school names, language patterns, employer "
     "prestige — cannot be fully removed without discarding legitimate signal, "
     "so they may still influence the result.</li>"
@@ -614,9 +613,8 @@ _ABOUT_BANNER_MD = (
     "CV screening is classified as high-risk AI under the EU AI Act and is "
     "well documented to encode demographic bias. Read these results as "
     "**candidate hypotheses to validate, not authoritative judgments.**\n\n"
-    "- Identifying details (name, contact info, age-implying dates) are "
-    "redacted before scoring, which evaluates skills, experience, education, "
-    "and role progression.\n"
+    "- PDF pages are sent unredacted to the model provider for transcription. "
+    "Identifying details are redacted from the text before scoring.\n"
     "- Some bias-encoding signals — school names, language patterns, employer "
     "prestige — cannot be fully removed without discarding legitimate signal, "
     "so they may still influence the result.\n"
@@ -647,18 +645,20 @@ def _format_money(n: int) -> str:
 
 
 def _source_line(src: Source) -> str:
-    # `[{domain}]: "{snippet}"` lives in a markdown context where a literal
-    # `]` in domain or `](` in snippet would forge a link target. Route both
-    # through `_md` so the brackets/parens stay inert text.
     snippet = _md(src.snippet)
     domain = _md(src.domain)
-    return f'- [{domain}]: "{snippet}"'
+    url = _md(str(src.url))
+    return f'- [{domain}]({url}): "{snippet}"'
 
 
 def _source_line_html(src: Source) -> str:
     domain = _html_inline(src.domain)
     snippet = _html_inline(src.snippet)
-    return f'<span class="gander-source-domain">{domain}</span> "{snippet}"'
+    url = _esc(str(src.url))
+    return (
+        f'<a class="gander-source-domain" href="{url}" '
+        f'target="_blank" rel="noopener noreferrer">{domain}</a> "{snippet}"'
+    )
 
 
 # --------------------------------------------------------------------------- #
