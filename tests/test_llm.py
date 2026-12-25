@@ -988,7 +988,7 @@ async def test_configured_slugs_present_in_catalog() -> None:
         "Authorization": f"Bearer {key}",
         "HTTP-Referer": os.environ.get(
             "OPENROUTER_HTTP_REFERER",
-            "https://huggingface.co/spaces/fridrichmrtn/probable-goose-machine",
+            "https://github.com/fridrichmrtn/probable-goose-machine",
         ),
         "X-Title": os.environ.get("OPENROUTER_APP_TITLE", "Gander"),
     }

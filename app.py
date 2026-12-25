@@ -77,7 +77,7 @@ def _read_error_report(user_message: str) -> Report:
 # Best-effort handle to the previous run's download artifact. Each completed run
 # writes a temp .md that must outlive `_write_report_md` (Gradio streams it from
 # disk on the download click), so it can't be auto-deleted; without cleanup /tmp
-# would grow one file per run on a long-lived Space. We unlink the PRIOR path
+# would grow one file per run on a long-lived server. We unlink the PRIOR path
 # when writing a new one — the file for the run that just finished is always
 # intact. This is process-wide state: on the rare concurrent-session path a
 # second run can unlink a file the first user hasn't downloaded yet, which is
@@ -189,19 +189,19 @@ _HERO_HTML = """
 """
 
 
-# Fail fast at MODULE scope, not in __main__: the README front-matter is
-# `sdk: gradio` / `app_file: app.py`, so the HF Spaces runtime IMPORTS this
-# module and serves the module-level `demo` itself — `python app.py` (and so
-# `__main__`) never runs on the real deploy path. A missing OPENROUTER_API_KEY
-# must surface here, before the UI is built, instead of as a confusing 401 on
-# the first request. `GANDER_SKIP_ENV_CHECK=1` lets keyless tooling import the
+# Fail fast at MODULE scope, before the UI is built: a missing
+# OPENROUTER_API_KEY must stop the deploy here instead of surfacing as a
+# confusing 401 on the first request. `GANDER_SKIP_ENV_CHECK=1` lets keyless tooling import the
 # module (e.g. `python -c "import app"` smoke checks); unit tests never import
 # `app`, and constructing LLMClient stays cheap and key-free.
 if os.environ.get("GANDER_SKIP_ENV_CHECK") != "1":
     check_env()
 
 
-with gr.Blocks(title="Gander · CV analysis") as demo:
+# Gradio keeps every upload on disk until the process exits unless told otherwise.
+# Sweep every 10 min, drop files older than 50 min: gone within the hour the
+# privacy copy below promises, but still there for a re-run on the same upload.
+with gr.Blocks(title="Gander · CV analysis", delete_cache=(600, 3000)) as demo:
     with gr.Column(elem_id="gander-app"):
         # One top-of-page <style>: hero CSS + the global report/tracker STYLE.
         # Injected once so per-yield renderers emit only class-bearing markup.
@@ -211,7 +211,7 @@ with gr.Blocks(title="Gander · CV analysis") as demo:
             '<p class="gander-caption">PDF or DOCX, max 10 MB. PDFs are uploaded '
             "to OpenRouter/Gemini as page images for transcription; DOCX is read "
             "locally. Salary data is fetched via DuckDuckGo search."
-            '<span class="privacy">Uploads are not retained by Gander.</span></p>'
+            '<span class="privacy">Uploads are deleted within an hour.</span></p>'
         )
         with gr.Row(elem_classes=["gander-actions"]):
             run_btn = gr.Button("Analyze CV", variant="primary", interactive=False)
@@ -377,7 +377,7 @@ with gr.Blocks(title="Gander · CV analysis") as demo:
 
 
 if __name__ == "__main__":
-    # check_env() already ran at module scope above (the import path HF uses).
-    # Free HF Space: 2 concurrent pipeline runs, 4 queued — caps LLM-budget
-    # blast radius from simultaneous users rather than CPU.
+    # check_env() already ran at module scope above.
+    # 2 concurrent pipeline runs, 4 queued — caps LLM-budget blast radius from
+    # simultaneous users rather than CPU.
     demo.queue(max_size=4, default_concurrency_limit=2).launch(max_file_size="10mb")

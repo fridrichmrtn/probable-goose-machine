@@ -291,7 +291,7 @@ class LLMClient:
             default_headers={
                 "HTTP-Referer": os.environ.get(
                     "OPENROUTER_HTTP_REFERER",
-                    "https://huggingface.co/spaces/fridrichmrtn/probable-goose-machine",
+                    "https://github.com/fridrichmrtn/probable-goose-machine",
                 ),
                 "X-Title": os.environ.get("OPENROUTER_APP_TITLE", "Gander"),
             },

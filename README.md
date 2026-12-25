@@ -1,25 +1,12 @@
----
-title: Gander
-emoji: 🪿
-colorFrom: gray
-colorTo: yellow
-sdk: gradio
-sdk_version: "6.14.0"
-app_file: app.py
-python_version: "3.11"
-pinned: false
----
-
 <p align="center">
   <img src="assets/gander.svg" width="120" alt="Gander logo: a goose with a monocle"/>
 </p>
 
 <p align="center"><em>a closer look at any CV</em></p>
 
-**Public Space:** https://huggingface.co/spaces/fridrichmrtn/probable-goose-machine
+**Live app:** https://gander-production-2e9d251d.up.railway.app
 
-The free Space may sleep after inactivity; the next visit wakes it and can take
-longer than a warm start. Local run:
+Local run:
 
 ```bash
 uv sync && OPENROUTER_API_KEY=... uv run python app.py
@@ -114,7 +101,8 @@ stage easy to run locally. The cost is real: DDG can rate-limit or return thin
 results. The salary stage fails closed when fewer than two usable sources
 survive, and T37 tracks deterministic DDG cassettes for the live suite.
 
-Gradio on Hugging Face Spaces was chosen for speed and reviewability. The app
+Gradio was chosen for speed and reviewability. It started on Hugging Face Spaces
+and now runs on Railway, which does not put it to sleep between visits. The app
 is one public URL, one upload control, and no account system. That constraint
 kept the product honest: no persistence, no user database, no hidden batch
 queue, and no state that would complicate the privacy story.
@@ -174,8 +162,8 @@ By default, PDF pages are rendered to images and uploaded unredacted to
 OpenRouter/Gemini for transcription. DOCX files use deterministic local text
 extraction unless `GANDER_DOCX_INGEST_MODE=llm` is set. Setting
 `GANDER_DOCX_INGEST_MODE=llm` also uploads unredacted DOCX text to the
-configured LLM provider. Uploaded files are not retained by Gander after
-processing.
+configured LLM provider. Uploaded files are deleted from the server within an
+hour.
 
 To avoid PDF vision upload and use deterministic local PDF text extraction
 instead:
@@ -191,38 +179,26 @@ PDF vision is also bounded server-side by `GANDER_VISION_MAX_PDF_BYTES`,
 `GANDER_VISION_MAX_PAGES`, rendered-page pixel limits, and total rendered image
 bytes so large files cannot silently expand provider cost.
 
-## Deployment Recovery
+## Deployment
 
-The public Space page is
-`https://huggingface.co/spaces/fridrichmrtn/probable-goose-machine`; the app URL
-is `https://fridrichmrtn-probable-goose-machine.hf.space`.
-GitHub `main` is the source of truth. Pushing to `main` triggers
-`.github/workflows/sync-to-hub.yml`, which pushes the same commit to the Space
-using the GitHub `HF_TOKEN` secret.
+The app runs on Railway: project `gander`, service `gander`, built from the
+`Dockerfile`. GitHub `main` is the source of truth. The service is connected to
+this repository and waits for CI, so only commits that pass CI deploy automatically.
 
-Required Hugging Face Space configuration:
+Service settings:
 
-- Secret: `OPENROUTER_API_KEY`.
-- Variable: `PYTHONPATH=/app/src`.
+- Variable `OPENROUTER_API_KEY`: the app exits at startup without it.
+- Variable `PORT=7860`: the port Gradio listens on and Railway probes.
+- Variable `GRADIO_ANALYTICS_ENABLED=False`.
+- Healthcheck path `/config`, one replica in EU West.
 
-Required GitHub configuration:
+GitHub needs the `OPENROUTER_API_KEY` secret for the `openrouter-live` CI job.
 
-- Secret: `HF_TOKEN` with write access to the Space.
-- Secret: `OPENROUTER_API_KEY` for the required `openrouter-live` CI job.
-
-The sync workflow defaults to `fridrichmrtn/probable-goose-machine`. Forks can
-set the `HF_SPACE_ID` repository variable to `owner/space` without editing the
-workflow.
-
-Rebind an existing Space through the Space settings page
-(`Settings -> Variables and secrets`), then run the sync workflow. To recreate
-the Space with the CLI:
+To deploy the working tree without GitHub:
 
 ```bash
-hf repos create fridrichmrtn/probable-goose-machine --type space --space-sdk gradio --public --secrets OPENROUTER_API_KEY=... --env PYTHONPATH=/app/src --exist-ok
-gh secret set HF_TOKEN
-gh variable set HF_SPACE_ID --body fridrichmrtn/probable-goose-machine
-gh workflow run sync-to-hub.yml
+railway link --project gander --service gander
+railway up
 ```
 
 ## Evaluation

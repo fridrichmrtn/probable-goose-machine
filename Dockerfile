@@ -14,8 +14,8 @@ ENV PYTHONPATH=/app/src
 # otherwise a container kill can swallow the last buffered events — exactly the
 # ones that would explain why it died.
 ENV PYTHONUNBUFFERED=1
-# Gradio's default port; HF Spaces also expects 7860. Bind to all interfaces so
-# the container is reachable from the host.
+# Gradio's default port; the Railway service sets PORT=7860 to match. Bind to all
+# interfaces so the container is reachable from the host.
 ENV GRADIO_SERVER_NAME=0.0.0.0
 EXPOSE 7860
 
@@ -26,4 +26,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 CMD pytho
 
 # OPENROUTER_API_KEY must be injected at runtime (-e or compose secrets); the
 # app calls gander.llm.check_env() at startup and exits if it is unset.
-CMD ["python", "app.py"]
+#
+# The loop keeps the page's promise that uploads are gone within an hour. It also
+# covers what Gradio's delete_cache misses: aborted uploads and report files.
+CMD ["sh", "-c", "while sleep 300; do find /tmp -type f -cmin +50 -delete; done & exec python app.py"]
