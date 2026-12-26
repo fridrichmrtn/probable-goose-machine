@@ -20,8 +20,10 @@ from gander.config import env_float, env_int
 from gander.errors import StageFailure, stage_boundary
 from gander.llm import get_client
 from gander.market import _COUNTRY_INFO, country_to_currency, currency_to_period, resolve_market
+from gander.normalize import _classify
 from gander.obs import emit
 from gander.schemas import Profile, SalaryEstimate, Source
+from gander.source_rubric import _period_hint
 
 # country_to_currency was a public helper on this module before the P0.1 hoist to
 # gander.market; keep the import re-exported so callers importing it from
@@ -57,10 +59,8 @@ _MAX_SALARY_SEARCH_TOTAL_TIMEOUT_S = 60.0
 # which has no absolute number to enforce; this currency-gated cap is the
 # deterministic floor under that soft rule and is a no-op outside CZK/month.
 _JUNIOR_CZK_MONTH_HIGH_CAP = 90_000
-# CZ baseline only: the curated boards we trust for CZ profiles. Outside CZ we
-# stop applying this list and let live-search ranking stand — the live-search
-# design philosophy is "trust the search engine; don't maintain per-country
-# tables." See tasks/T46_salary_multi_market.md.
+# Site priority breaks ties between equally relevant CZ sources. Other markets
+# keep search-engine order (tasks/T46_salary_multi_market.md).
 _SALARY_DOMAIN_PRIORITY: tuple[str, ...] = (
     "platy.cz",
     "profesia.cz",
@@ -69,6 +69,7 @@ _SALARY_DOMAIN_PRIORITY: tuple[str, ...] = (
 )
 
 _ISO_4217_SHAPE = re.compile(r"^[A-Z]{3}$")
+_CZ_CURRENCY_RE = re.compile(r"\b(?:CZK|Kč|Kc)\b", re.IGNORECASE)
 
 _CURRENCY_CODES = "|".join(sorted({code for code, _ in _COUNTRY_INFO.values()}))
 _LOCAL_CURRENCY = r"(?:K[cč]|zł|kr|Ft)"
@@ -170,11 +171,11 @@ def _apply_sanity_caps(profile: Profile, estimate: SalaryEstimate) -> SalaryEsti
 
 
 def build_queries(profile: Profile, *, today: date | None = None) -> list[str]:
-    """Build 2-3 locality-first search queries with country/currency hints.
+    """Build up to five salary search queries with country/currency hints.
 
     Pure function. No I/O.
 
-    CZ profiles keep the curated `site:platy.cz` / `site:profesia.cz` baseline.
+    CZ profiles include targeted board queries and a broad CZK query.
     All other countries delegate to live search: queries include the country
     name and the local ISO-4217 currency token, but no `site:` lock-in — the
     design avoids per-country curated domain tables on purpose
@@ -200,7 +201,7 @@ def build_queries(profile: Profile, *, today: date | None = None) -> list[str]:
         city = location.strip() if location else "Praha"
         queries = [
             f"{role} salary {city} site:platy.cz",
-            f"{role} salary {city} site:profesia.cz",
+            f"{role} salary Czech Republic CZK",
             f"{role} mzda CZK {year}",
         ]
         if not (profile.is_management and canonical and profile.detected_years_experience >= 10):
@@ -232,14 +233,16 @@ def build_queries(profile: Profile, *, today: date | None = None) -> list[str]:
         queries.insert(0, " ".join(part for part in query_parts if part).strip())
 
     if profile.detected_years_experience >= 10:
+        level = _classify(role)
+        senior_role = role if level and level[0] != "mid" else f"senior {role}"
         if country == "CZ":
-            queries.append(f"senior {role} salary EUR Europe {year}")
+            queries.append(f"{senior_role} salary EUR Europe {year}")
         elif country_name:
-            queries.append(f"senior {role} salary {country_name} {currency} {year}")
+            queries.append(f"{senior_role} salary {country_name} {currency} {year}")
         else:
-            queries.append(f"senior {role} salary {currency} {year}")
+            queries.append(f"{senior_role} salary {currency} {year}")
 
-    # Cap covers all attached signals: 2-3 locality + optional management + optional senior.
+    # Cap covers the market queries and the management and tenure queries when present.
     return queries[:5]
 
 
@@ -255,9 +258,10 @@ def _ddg_text(query: str, timeout_s: float | None = None) -> list[dict[str, Any]
                     backend=backends,
                 )
             )
-        except Exception:
+        except Exception as exc:
             if backends == "auto":
                 raise
+            emit("salary", "ddg_auto_fallback", exc_type=type(exc).__name__)
             return list(
                 ddg.text(
                     query,
@@ -307,19 +311,22 @@ def _salary_domain_rank(source: Source) -> int:
     return len(_SALARY_DOMAIN_PRIORITY)
 
 
-def _prioritize_sources(sources: list[Source], *, apply_priority: bool) -> list[Source]:
-    """Rank sources for the LLM. CZ -> curated priority list; everywhere else
-    preserves search-engine order (the live-search-first design philosophy).
-    """
+def _prioritize_sources(sources: list[Source], *, apply_priority: bool, role: str) -> list[Source]:
+    """Rank CZ sources by pay evidence and site, preserving search order on ties."""
     if not apply_priority:
         return list(sources)
-    return [
-        source
-        for _, source in sorted(
-            enumerate(sources),
-            key=lambda indexed: (_salary_domain_rank(indexed[1]), indexed[0]),
-        )
-    ]
+
+    role_words = set(re.findall(r"\w+", role.casefold()))
+
+    def sort_key(source: Source) -> tuple[int, int]:
+        snippet = source.snippet
+        score = 0
+        if _CZ_CURRENCY_RE.search(snippet) and _has_pay_figure(snippet):
+            score = len(role_words.intersection(re.findall(r"\w+", snippet.casefold())))
+            score += _period_hint(snippet) == "month"
+        return -score, _salary_domain_rank(source)
+
+    return sorted(sources, key=sort_key)
 
 
 def _tld_histogram(sources: list[Source]) -> dict[str, int]:
@@ -341,6 +348,7 @@ async def search(
     *,
     country: str,
     currency_hint: str,
+    role: str = "",
 ) -> list[Source]:
     """Run DDG queries off the event loop, dedupe by URL, return up to 8 sources.
 
@@ -400,7 +408,7 @@ async def search(
             continue
         candidates.append(source)
 
-    sources = _prioritize_sources(candidates, apply_priority=(country == "CZ"))[
+    sources = _prioritize_sources(candidates, apply_priority=(country == "CZ"), role=role)[
         :_SALARY_LLM_SOURCE_LIMIT
     ]
 
@@ -458,9 +466,10 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
         country_name = spec.country_name
         currency_hint = spec.currency
         period_hint = spec.period
+        role = profile.canonical_role or profile.detected_role
 
         try:
-            sources = await search(queries, country=country, currency_hint=currency_hint)
+            sources = await search(queries, country=country, currency_hint=currency_hint, role=role)
         except Exception as exc:
             # Catches every search escape path (transport errors, the deliberate
             # `<2 sources` RuntimeError, anything else) so the
@@ -488,7 +497,7 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
         user_payload = json.dumps(
             {
                 "context": {
-                    "role": profile.canonical_role or profile.detected_role,
+                    "role": role,
                     "seniority": profile.seniority_band,
                     "is_management": profile.is_management,
                     "location": profile.detected_location,

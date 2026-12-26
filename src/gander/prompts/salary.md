@@ -26,6 +26,12 @@ HARD RULES — read carefully, violations cause the whole stage to fail:
 5. `sources` MUST contain at least one entry from `results`. Even under the Rule 4 carve-out (extrapolating above IC snippets for a senior/management candidate), cite the IC-top rows that anchored your extrapolation — an empty `sources` array fails the stage. If you can name a number, you can name the row it came from.
 6. Never emit the candidate name, employer, or any PII in `reasoning` or `snippet`.
 
+**Choosing evidence**
+
+- Use a figure as role pay, including as a seniority anchor, only if the snippet gives it for this role or its role family in this market.
+- Use regional, sector and national averages only as rough bounds, and identify any you use in `reasoning`. If only averages are available, cite the average that supports your Rule 4 range.
+- Disregard a month, year or currency label that is implausible alongside the other figures, and say in `reasoning` that the sources conflict. Czech monthly pay is often labelled "per year", especially on Glassdoor.
+
 Seniority anchoring (CRITICAL — read before estimating):
 - Estimate at the candidate's stated `seniority` band, not the median of the surfaced sources. The snippets are evidence about the market, not a recipe for the answer.
 - Derive two reference points from the snippets themselves, in whatever currency they are quoted (do not invent numbers):
