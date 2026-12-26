@@ -28,9 +28,9 @@ HARD RULES — read carefully, violations cause the whole stage to fail:
 
 **Choosing evidence**
 
-- Use a figure as role pay, including as a seniority anchor, only if the snippet gives it for this role or its role family in this market.
+- Use a figure as role pay only if the snippet gives it for this role or its role family in this market. IC figures from that role family can anchor staff, head and management estimates.
 - Use regional, sector and national averages only as rough bounds, and identify any you use in `reasoning`. If only averages are available, cite the average that supports your Rule 4 range.
-- Disregard a month, year or currency label that is implausible alongside the other figures, and say in `reasoning` that the sources conflict. Czech monthly pay is often labelled "per year", especially on Glassdoor.
+- If a month or year label is implausible alongside the other figures, read the figure in the period those figures support and say in `reasoning` that the sources conflict. Czech monthly pay is often labelled "per year", especially on Glassdoor.
 
 Seniority anchoring (CRITICAL — read before estimating):
 - Estimate at the candidate's stated `seniority` band, not the median of the surfaced sources. The snippets are evidence about the market, not a recipe for the answer.

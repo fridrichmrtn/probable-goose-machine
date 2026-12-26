@@ -111,8 +111,10 @@ def test_build_queries_adds_senior_only_to_unleveled_titles(
     profile = _country_profile(country=country, location="", role=role, years=10)
     queries = build_queries(profile, today=date(2026, 5, 25))
 
-    assert len(queries) == (5 if country == "CZ" else 3)
-    assert queries[-1] == f"{query_role} salary {market} 2026"
+    expected_query = f"{query_role} salary {market} 2026"
+    assert expected_query in queries
+    assert len(queries) == len(set(queries))
+    assert f"senior {expected_query}" not in queries
 
 
 @pytest.mark.fast
@@ -622,12 +624,16 @@ async def test_estimate_salary_caps_inflated_junior_czk_month_range(
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(
+    "annual_pay, monthly_pay",
+    [("900 000 CZK", "100 000 Kč"), ("CZK95,000", "56 000Kč")],
+)
 async def test_estimate_salary_prioritizes_cz_role_pay_before_trimming(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, annual_pay: str, monthly_pay: str
 ) -> None:
     profesia = {
         "href": "https://www.profesia.cz/engineer",
-        "body": "QA Engineer earns 900 000 CZK per year.",
+        "body": f"QA Engineer earns {annual_pay} per year.",
     }
     generic_results = [
         {"href": f"https://example.com/generic-{i}", "body": "Generic salary article"}
@@ -639,8 +645,11 @@ async def test_estimate_salary_prioritizes_cz_role_pay_before_trimming(
         {"href": "https://example.com/z", "body": "QA Engineer 95 000 Kc."},
         {"href": "https://example.com/a", "body": "Engineer, engineer: 90k czk monthly."},
         profesia,
-        {"href": "https://example.com/top", "body": "QA ENGINEER earns 100 000 Kč monthly."},
-        {"href": "https://www.platy.cz/foreign", "body": "QA Engineer monthly pay $8k, code xczk."},
+        {"href": "https://example.com/top", "body": f"QA ENGINEER earns {monthly_pay} monthly."},
+        {
+            "href": "https://www.platy.cz/foreign",
+            "body": "QA Engineer monthly pay $8k, code xczk, 2 000 Kcal.",
+        },
     ]
     _patch_ddgs(monkeypatch, MagicMock(return_value=raw_results))
     estimate = SalaryEstimate.model_validate(

@@ -69,7 +69,7 @@ _SALARY_DOMAIN_PRIORITY: tuple[str, ...] = (
 )
 
 _ISO_4217_SHAPE = re.compile(r"^[A-Z]{3}$")
-_CZ_CURRENCY_RE = re.compile(r"\b(?:CZK|Kč|Kc)\b", re.IGNORECASE)
+_CZ_CURRENCY_RE = re.compile(r"(?<![^\W\d_])(?:CZK|K[cč])(?![^\W\d_])", re.IGNORECASE)
 
 _CURRENCY_CODES = "|".join(sorted({code for code, _ in _COUNTRY_INFO.values()}))
 _LOCAL_CURRENCY = r"(?:K[cč]|zł|kr|Ft)"
@@ -243,7 +243,7 @@ def build_queries(profile: Profile, *, today: date | None = None) -> list[str]:
             queries.append(f"{senior_role} salary {currency} {year}")
 
     # Cap covers the market queries and the management and tenure queries when present.
-    return queries[:5]
+    return list(dict.fromkeys(queries))[:5]
 
 
 def _ddg_text(query: str, timeout_s: float | None = None) -> list[dict[str, Any]]:
