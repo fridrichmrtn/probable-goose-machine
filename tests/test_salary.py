@@ -9,7 +9,7 @@ import time
 from datetime import date
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -81,7 +81,8 @@ def test_build_queries_cz_profile_targets_local_boards() -> None:
     assert len(queries) == 4
     assert all(" OR " not in q for q in queries)
     assert any("site:platy.cz" in q for q in queries)
-    assert any("site:profesia.cz" in q for q in queries)
+    assert queries[1] == "Senior Data Scientist salary Czech Republic CZK"
+    assert all("site:profesia.cz" not in q for q in queries)
 
 
 @pytest.mark.fast
@@ -90,6 +91,30 @@ def test_build_queries_cz_senior_keeps_eur_cross_check() -> None:
     queries = build_queries(profile)
     assert len(queries) == 5
     assert any("EUR" in q for q in queries), "senior CZ profile must keep the EUR cross-check query"
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "country, role, query_role, market",
+    [
+        ("CZ", "Senior Engineer", "Senior Engineer", "EUR Europe"),
+        ("DE", "Staff Engineer", "Staff Engineer", "Germany EUR"),
+        ("XX", "Head of Engineering", "Head of Engineering", "USD"),
+        ("DE", "Junior Engineer", "Junior Engineer", "Germany EUR"),
+        ("CZ", "Engineer", "senior Engineer", "EUR Europe"),
+        ("XX", "Designer", "senior Designer", "USD"),
+    ],
+)
+def test_build_queries_adds_senior_only_to_unleveled_titles(
+    country: str, role: str, query_role: str, market: str
+) -> None:
+    profile = _country_profile(country=country, location="", role=role, years=10)
+    queries = build_queries(profile, today=date(2026, 5, 25))
+
+    expected_query = f"{query_role} salary {market} 2026"
+    assert expected_query in queries
+    assert len(queries) == len(set(queries))
+    assert f"senior {expected_query}" not in queries
 
 
 @pytest.mark.fast
@@ -221,6 +246,27 @@ def test_ddg_text_falls_back_to_auto_when_configured_backends_fail(
         "max_results": 20,
         "backend": "auto",
     }
+
+
+@pytest.mark.fast
+def test_ddg_text_emits_only_exception_type_when_falling_back_to_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_ddgs(monkeypatch, MagicMock(side_effect=[RuntimeError("private query"), []]))
+    monkeypatch.setenv("GANDER_SALARY_SEARCH_BACKENDS", "brave")
+
+    events: list[dict[str, Any]] = []
+    with subscribe(events.append):
+        assert salary_mod._ddg_text("private query") == []
+
+    assert events == [
+        {
+            "stage": "salary",
+            "run_id": None,
+            "event": "ddg_auto_fallback",
+            "exc_type": "RuntimeError",
+        }
+    ]
 
 
 @pytest.mark.fast
@@ -578,43 +624,63 @@ async def test_estimate_salary_caps_inflated_junior_czk_month_range(
 
 
 @pytest.mark.fast
-async def test_search_prioritizes_known_salary_domains_before_trimming(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "annual_pay, monthly_pay",
+    [("900 000 CZK", "100 000 Kč"), ("CZK95,000", "56 000Kč")],
+)
+async def test_estimate_salary_prioritizes_cz_role_pay_before_trimming(
+    monkeypatch: pytest.MonkeyPatch, annual_pay: str, monthly_pay: str
 ) -> None:
+    profesia = {
+        "href": "https://www.profesia.cz/engineer",
+        "body": f"QA Engineer earns {annual_pay} per year.",
+    }
     generic_results = [
-        {
-            "href": f"https://example{i}.com/result",
-            "body": f"Generic salary article {i}",
-        }
-        for i in range(10)
+        {"href": f"https://example.com/generic-{i}", "body": "Generic salary article"}
+        for i in range(8)
     ]
     raw_results = [
         *generic_results,
+        {"href": "https://www.platy.cz/categories", "body": "QA Engineer salaries in CZK monthly."},
+        {"href": "https://example.com/z", "body": "QA Engineer 95 000 Kc."},
+        {"href": "https://example.com/a", "body": "Engineer, engineer: 90k czk monthly."},
+        profesia,
+        {"href": "https://example.com/top", "body": f"QA ENGINEER earns {monthly_pay} monthly."},
         {
-            "href": "https://www.profesia.cz/prace/senior-data-scientist",
-            "body": "Senior Data Scientist 110 000 - 150 000 Kc gross monthly.",
-        },
-        {
-            "href": "https://www.platy.cz/platy/it/data-scientist",
-            "body": "90. percentil 130 000 Kc/mes.",
+            "href": "https://www.platy.cz/foreign",
+            "body": "QA Engineer monthly pay $8k, code xczk, 2 000 Kcal.",
         },
     ]
-
-    def fake_ddg_text(_query: str, _timeout_s: float | None = None) -> list[dict[str, Any]]:
-        return raw_results
-
-    monkeypatch.setattr(salary_mod, "_ddg_text", fake_ddg_text)
-
-    sources = await salary_mod.search(
-        ["senior data scientist salary Prague"],
-        country="CZ",
-        currency_hint="CZK",
+    _patch_ddgs(monkeypatch, MagicMock(return_value=raw_results))
+    estimate = SalaryEstimate.model_validate(
+        {
+            "low": 70_000,
+            "high": 90_000,
+            "currency": "CZK",
+            "period": "month",
+            "sources": [
+                {"url": profesia["href"], "snippet": profesia["body"], "domain": "www.profesia.cz"}
+            ],
+            "reasoning": "Based on the listed salary.",
+        }
     )
+    complete_json = AsyncMock(return_value=estimate)
+    monkeypatch.setattr(LLMClient, "complete_json", complete_json)
+    profile = _cz_profile(role="Developer").model_copy(update={"canonical_role": "QA Engineer"})
 
-    assert len(sources) == 8
-    assert [s.domain for s in sources[:2]] == ["www.platy.cz", "www.profesia.cz"]
-    assert all(s.domain != "example8.com" for s in sources)
-    assert all(s.domain != "example9.com" for s in sources)
+    assert isinstance(await estimate_salary(profile), SalaryEstimate)
+
+    payload = json.loads(complete_json.call_args.kwargs["user"])
+    assert [row["url"] for row in payload["results"]] == [
+        "https://example.com/top",
+        profesia["href"],
+        "https://example.com/z",
+        "https://example.com/a",
+        "https://www.platy.cz/categories",
+        "https://www.platy.cz/foreign",
+        generic_results[0]["href"],
+        generic_results[1]["href"],
+    ]
 
 
 @pytest.mark.fast
