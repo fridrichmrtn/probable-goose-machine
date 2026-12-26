@@ -525,7 +525,7 @@ async def estimate_salary(profile: Profile) -> SalaryEstimate | StageFailure:
                 model="reasoning",
                 temperature=0.0,
                 max_retries=2,
-                max_tokens=768,
+                max_tokens=4096,  # the backup model's reasoning counts too
             )
         except Exception as exc:
             emit(

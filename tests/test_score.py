@@ -219,7 +219,7 @@ async def test_score_no_partial_when_all_verify(
         ("skills", "experience", "education", "soft_signals")
     )
     assert not any(e["event"] == "score_partial" for e in events)
-    assert captured["max_tokens"] == 1024
+    assert captured["max_tokens"] == 4096
     components_evt = next(e for e in events if e["event"] == "score_components")
     assert components_evt["verified"] == 4
     assert components_evt["dropped"] == 0

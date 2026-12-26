@@ -445,7 +445,7 @@ async def test_estimate_salary_survives_single_query_failure(
         f"expected SalaryEstimate, got {type(result).__name__}: {result}"
     )
     assert result.currency == "CZK"
-    assert captured["max_tokens"] == 768
+    assert captured["max_tokens"] == 4096
 
     # Obs contract: search_event reports the one failed query; the dedicated
     # `query_failures` event carries the type detail.
