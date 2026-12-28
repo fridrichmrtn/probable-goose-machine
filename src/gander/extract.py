@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 import unicodedata
 from collections.abc import Sequence
@@ -22,7 +23,7 @@ from gander.ingest import LOW_EVIDENCE_MSG
 from gander.llm import LLMClient, get_client
 from gander.normalize import _title_prefix_candidates, normalize_role_with_llm_fallback
 from gander.schemas import Anchor, Profile, ProfileItem, RedactedCV
-from gander.verify import CompatJudge, drop_unverified_compat, verify_quote
+from gander.verify import CompatJudge, drop_unverified_compat, find_normalized_span, verify_quote
 
 _PROMPTS_DIR = Path(__file__).parent / "prompts"
 _LIST_FIELDS: tuple[str, ...] = ("skills", "experience", "education", "soft_signals")
@@ -124,10 +125,8 @@ def _evidence_key(quote: str) -> str:
 
 def _quote_source_index(source: str, quote: str) -> int:
     """Best-effort source offset for verified anchor quotes; missing quotes sort last."""
-    haystack = unicodedata.normalize("NFC", source).casefold()
-    needle = unicodedata.normalize("NFC", quote).casefold()
-    idx = haystack.find(needle)
-    return idx if idx >= 0 else len(haystack)
+    span = find_normalized_span(source, quote)
+    return span[0] if span is not None else sys.maxsize
 
 
 def _is_embedded_title(summary: str, source_lines: list[str]) -> bool:

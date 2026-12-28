@@ -68,6 +68,42 @@ def _normalize(text: str) -> str:
     return _WS.sub(" ", unicodedata.normalize("NFC", text).strip().lower())
 
 
+def _normalized_with_offsets(text: str) -> tuple[str, list[int]]:
+    normalized = unicodedata.normalize("NFC", text).casefold()
+    chars: list[str] = []
+    offsets: list[int] = []
+    in_ws = False
+    for i, ch in enumerate(normalized):
+        if ch.isspace():
+            if not in_ws:
+                chars.append(" ")
+                offsets.append(i)
+                in_ws = True
+            continue
+        chars.append(ch)
+        offsets.append(i)
+        in_ws = False
+
+    start = 1 if chars and chars[0] == " " else 0
+    end = len(chars) - 1 if chars and chars[-1] == " " else len(chars)
+    return "".join(chars[start:end]), offsets[start:end]
+
+
+def find_normalized_span(source: str, quote: str) -> tuple[int, int] | None:
+    """Locate the first quote across line breaks, preserving whitespace offsets."""
+    haystack, offsets = _normalized_with_offsets(source)
+    needle = " ".join(unicodedata.normalize("NFC", quote).casefold().split())
+    if not needle:
+        return None
+    idx = haystack.find(needle)
+    if idx < 0:
+        return None
+    end_idx = idx + len(needle) - 1
+    if idx >= len(offsets) or end_idx >= len(offsets):
+        return None
+    return offsets[idx], offsets[end_idx] + 1
+
+
 def _is_known_section_header(text: str) -> bool:
     return bool(section_name_candidates(text) & NORMALIZED_SECTION_NAMES)
 

@@ -13,6 +13,7 @@ from gander.extract import (
     _cv_composite_score,
     _evidence_key,
     _is_embedded_title,
+    _quote_source_index,
     extract_profile,
     load_prompt,
 )
@@ -632,8 +633,19 @@ async def test_extract_normalizes_valid_but_wrong_side_entry_role(
 
 
 @pytest.mark.fast
+def test_quote_source_index_sorts_missing_after_casefold_expanded_match() -> None:
+    source = "Straße " * 20 + "\nData\n    Scientist"
+
+    assert _quote_source_index(source, "Data Scientist") < _quote_source_index(
+        source, "Missing quote"
+    )
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("separator", [" ", "\n    "], ids=["single-line", "wrapped"])
 async def test_extract_role_recovery_preserves_cv_order_over_peak_seniority(
     monkeypatch: pytest.MonkeyPatch,
+    separator: str,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
 
@@ -645,8 +657,10 @@ async def test_extract_role_recovery_preserves_cv_order_over_peak_seniority(
         "Head of Data Science led a historical analytics group before returning "
         "to individual contributor delivery"
     )
+    # The model flattens line breaks when quoting the current job.
+    current_source = current_quote.replace("models for", f"models{separator}for")
     redacted = RedactedCV(
-        text=(f"## Work Experience\n{current_quote}.\n{prior_quote}.\n"),
+        text=f"## Work Experience\n{current_source}.\n{prior_quote}.\n",
         audit_log=[],
     )
     llm_profile = Profile(
