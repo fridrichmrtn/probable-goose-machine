@@ -15,7 +15,7 @@ from ddgs.exceptions import RatelimitException
 
 from gander import obs, pipeline, salary
 from gander.errors import StageFailure
-from gander.report import render_html
+from gander.report import REPORT_SECTIONS
 from gander.schemas import (
     Anchor,
     Component,
@@ -401,11 +401,11 @@ async def test_salary_ratelimit_degrades_only_salary_block(
     assert final.statuses["salary"] == "failed"
     assert final.statuses["score"] == "done"
 
-    body = render_html(final)
+    body = "".join(render(final) for render in REPORT_SECTIONS)
     assert "temporarily rate-limited" in body
-    assert "Overall score" in body
+    assert "<h3>Score</h3>" in body
     assert "Confidence" in body
-    assert "Plan" in body
+    assert "<h2>Steps toward a 30% raise</h2>" in body
     assert final.statuses["growth"] == "done"
     assert _growth()[0].what in body
 

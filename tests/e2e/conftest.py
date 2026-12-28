@@ -59,7 +59,7 @@ def _find_free_port() -> int:
 
 
 @pytest.fixture(scope="session")
-def live_app_url():
+def live_app_url(tmp_path_factory: pytest.TempPathFactory):
     """Launch the Gradio app in-process with all pipeline stages stubbed.
 
     Uses a session-scoped MonkeyPatch so the stubs outlive individual tests.
@@ -71,6 +71,8 @@ def live_app_url():
     from tests._fakes import patch_pipeline_stages
 
     mp = MonkeyPatch()
+    # Separate upload caches for concurrently running browser suites.
+    mp.setenv("GRADIO_TEMP_DIR", str(tmp_path_factory.mktemp("gradio")))
     # e2e_delays=True adds 50 ms per stage so Gradio's SSE streaming has time
     # to deliver each intermediate update to the browser. Without delays the
     # pipeline completes in ~35 ms and Gradio coalesces SSE events, leaving the
@@ -81,7 +83,9 @@ def live_app_url():
     import app as _app
 
     port = _find_free_port()
-    _app.demo.launch(prevent_thread_lock=True, server_port=port, quiet=True)
+    _app.demo.queue(max_size=4, default_concurrency_limit=2).launch(
+        prevent_thread_lock=True, server_port=port, quiet=True, **_app.LAUNCH_KWARGS
+    )
     url = _app.demo.local_url
     # Gradio appends a trailing slash; strip it so tests get a clean base URL.
     yield url.rstrip("/")

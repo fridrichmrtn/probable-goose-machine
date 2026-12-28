@@ -19,7 +19,9 @@ from typing import Any
 import pytest
 
 from gander import pipeline
-from gander.report import render_html
+from gander.errors import StageFailure
+from gander.ingest import CORRUPT_MSG
+from gander.report import REPORT_SECTIONS, render_closing, render_error
 from gander.schemas import Report
 
 # Random bytes with `.pdf` suffix → `extract_text` returns CORRUPT_MSG, the
@@ -35,19 +37,15 @@ async def _collect(it: Any) -> list[Report]:
 
 @pytest.mark.fast
 async def test_every_yield_is_renderable_without_exception() -> None:
-    """Each intermediate `Report` must round-trip through `render_html`
-    without raising. The initial yield (profile=None) renders to an empty
-    string; once profile becomes a StageFailure, the renderer short-circuits
-    to a single failure callout. Neither path may raise — a Gradio re-render
-    loop swallowing a traceback would silently stall the UI."""
+    """Every corrupt-file snapshot leaves the report empty and its error can render."""
     reports = await _collect(pipeline.run(_CORRUPT_BYTES, _CORRUPT_NAME))
     assert len(reports) >= 2, "pipeline must yield at least an initial + final report"
-    for i, r in enumerate(reports):
-        try:
-            out = render_html(r)
-        except Exception as exc:
-            pytest.fail(f"render_html raised on yield #{i}: {type(exc).__name__}: {exc}")
-        assert isinstance(out, str)
+    for report in reports:
+        for render in (*REPORT_SECTIONS, render_closing):
+            assert render(report) == ""
+    failure = reports[-1].profile
+    assert isinstance(failure, StageFailure)
+    assert CORRUPT_MSG in render_error(failure.user_message)
 
 
 @pytest.mark.fast
