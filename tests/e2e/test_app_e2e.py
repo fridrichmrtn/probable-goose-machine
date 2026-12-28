@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from importlib.resources import files
 from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit
@@ -64,6 +65,8 @@ def test_page_loads_and_analyze_is_gated(
     heading = "Check a CV"
     expect(page.get_by_role("heading", name=heading, level=1)).to_be_visible()
     expect(page.locator(".gander-brand")).to_have_text("Gander")
+    icon = page.request.get(f"{live_app_url}/favicon.ico").body()
+    assert icon == files("gander").joinpath("favicon.png").read_bytes()
     expect(
         page.get_by_text("A score, a salary range and a growth plan", exact=False)
     ).to_be_visible()

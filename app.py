@@ -77,6 +77,7 @@ _FONT_CSS = "".join(
 LAUNCH_KWARGS: dict[str, Any] = {
     "theme": _THEME,
     "css": _FONT_CSS + files("gander").joinpath("ui.css").read_text(encoding="utf-8"),
+    "favicon_path": str(files("gander").joinpath("favicon.png")),
     "footer_links": [],
     "max_file_size": "10mb",
 }
@@ -142,14 +143,13 @@ def _write_report_md(body: str) -> str:
 
 _BRAND_HTML = """
 <div class="gander-brand">
-  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"
-       stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="9 3 53 58" fill="currentColor"
        aria-hidden="true">
-    <circle cx="34" cy="22" r="11"/>
-    <path d="M45 19 L 58 22 L 45 26"/>
-    <path d="M28 32 C 22 38, 30 46, 22 52 C 18 55, 14 56, 11 57"/>
-    <circle cx="34" cy="22" r="1.4" fill="currentColor" stroke="none"/>
-    <path d="M43 30 Q 45 35 41 38" stroke-dasharray="1.5 2"/>
+    <path fill="var(--g-signal)" d="M38 11H44Q54 11.5 62 18.5Q54 24.5 38 24Z"/>
+    <path fill-rule="evenodd"
+          d="M45 20V42C45 54 37 61 26 61C18.5 61 13 58.5 9 54L15 47.5C18 50.5 21.5 52 26 52
+             C32 52 36 48.5 36 42V35.5C33 37.3 30 38 27 38A17 17 0 1 1 45 20Z
+             M29 23A4 4 0 1 0 29 15A4 4 0 0 0 29 23Z"/>
   </svg>
   <span>Gander</span>
 </div>

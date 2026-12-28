@@ -152,13 +152,7 @@ body.dark {
 }
 
 #gander-app .gander-brand svg {
-  width: 34px;
-  height: 34px;
-}
-
-#gander-app .gander-brand svg circle:last-of-type {
-  fill: var(--g-signal);
-  r: 3px;
+  height: 30px;
 }
 
 /* Filled ink is for the one thing to press. Everything else is an underlined word. */
