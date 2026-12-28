@@ -1,13 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Gander logo: a goose with a monocle">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Gander logo: a lowercase g drawn as a goose">
   <title>Gander</title>
-  <!-- Head doubles as monocle frame -->
-  <circle cx="34" cy="22" r="11"/>
-  <!-- Beak -->
-  <path d="M45 19 L 58 22 L 45 26"/>
-  <!-- Neck S-curve -->
-  <path d="M28 32 C 22 38, 30 46, 22 52 C 18 55, 14 56, 11 57"/>
-  <!-- Eye -->
-  <circle cx="34" cy="22" r="1.4" fill="currentColor" stroke="none"/>
-  <!-- Monocle chain -->
-  <path d="M43 30 Q 45 35 41 38" stroke-dasharray="1.5 2"/>
+  <rect width="64" height="64" fill="#12132a"/>
+  <g transform="translate(32 32) scale(.82) translate(-35.5 -32.5)">
+    <!-- Beak, tucked under the head -->
+    <path fill="#ff5630" d="M38 11H44Q54 11.5 62 18.5Q54 24.5 38 24Z"/>
+    <!-- Head with the eye cut out, neck and hook -->
+    <path fill="#eceef3" fill-rule="evenodd" d="M45 20V42C45 54 37 61 26 61C18.5 61 13 58.5 9 54L15 47.5C18 50.5 21.5 52 26 52C32 52 36 48.5 36 42V35.5C33 37.3 30 38 27 38A17 17 0 1 1 45 20ZM29 23A4 4 0 1 0 29 15A4 4 0 0 0 29 23Z"/>
+  </g>
 </svg>

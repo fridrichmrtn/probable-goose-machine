@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/gander.svg" width="120" alt="Gander logo: a goose with a monocle"/>
+  <img src="assets/gander.svg" width="120" alt="Gander logo: a lowercase g drawn as a goose"/>
 </p>
 
 <p align="center"><em>a closer look at any CV</em></p>
