@@ -277,6 +277,10 @@ body.dark {
   border-bottom: 1px solid var(--g-control-line);
 }
 
+#gander-app .gander-copy .gander-row + h3 {
+  margin-block-start: 16px;
+}
+
 #gander-app .gander-copy summary {
   display: flex;
   align-items: baseline;

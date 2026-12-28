@@ -13,11 +13,10 @@ from playwright.sync_api import Browser, Locator, Page, Response, expect
 
 from gander import ingest, pipeline
 from gander.errors import StageFailure
-from gander.schemas import Report
+from gander.schemas import REPORT_STAGE_NAMES, Report
 from tests._fakes import (
     _LONG_EVIDENCE_QUOTE,
     fake_confidence,
-    fake_profile,
     fake_salary,
     fake_score,
 )
@@ -360,9 +359,9 @@ def test_bad_file_clears_upload(
     _upload(
         page, live_app_url, {"name": "bad.pdf", "mimeType": "application/pdf", "buffer": b"bad"}
     )
-    _button(page, "Analyze CV").click()
+    _button(page, "Analyze CV").press("Enter")
     expect(page.get_by_role("alert").filter(has_text=message)).to_have_text(message)
-    expect(page.locator("input[type=file]")).to_be_attached()
+    expect(page.get_by_role("button", name="Click to upload", exact=False)).to_be_focused()
     expect(page.locator(".gander-tracker")).to_have_count(0)
     expect(_button(page, "Analyze CV")).to_be_hidden()
     expect(_button(page, "Download report")).to_be_hidden()
@@ -373,19 +372,28 @@ def test_bad_file_clears_upload(
     expect(page.get_by_text(message, exact=True)).to_have_count(0)
 
 
+@pytest.mark.parametrize(
+    ("stage", "worker"), [("profile", "extract_profile"), ("ingest", "extract_text")]
+)
 def test_failed_profile_keeps_file_and_can_rerun(
-    page: Page, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
+    page: Page,
+    live_app_url: str,
+    cv_fixture_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    worker: str,
 ) -> None:
     attempts = 0
+    original = getattr(pipeline, worker)
 
     async def fail_once(*args):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            return StageFailure(stage="profile", user_message=_MODEL_ERROR)
-        return fake_profile()
+            return StageFailure(stage=stage, user_message=_MODEL_ERROR)
+        return await original(*args)
 
-    monkeypatch.setattr(pipeline, "extract_profile", fail_once)
+    monkeypatch.setattr(pipeline, worker, fail_once)
     _upload(page, live_app_url, cv_fixture_path)
     analyze = _button(page, "Analyze CV")
     analyze.click()
@@ -485,11 +493,13 @@ def test_try_again_is_available_only_on_stage_failure(
     assert attempts == 2
 
 
+@pytest.mark.parametrize("raises", [True, False], ids=["exception", "missing-profile"])
 def test_worker_exception_restores_ready_state(
     page: Page,
     live_app_url: str,
     cv_fixture_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    raises: bool,
 ) -> None:
     import app
 
@@ -497,8 +507,9 @@ def test_worker_exception_restores_ready_state(
 
     async def broken_work(*args) -> AsyncIterator[Report]:
         await _wait(release)
-        raise RuntimeError("fake unexpected error")
-        yield Report(statuses={})  # pragma: no cover - mark function as a generator
+        if raises:
+            raise RuntimeError("fake unexpected error")
+        yield Report(statuses={stage: "pending" for stage in REPORT_STAGE_NAMES})
 
     monkeypatch.setattr(app, "pipeline_run", broken_work)
     _upload(page, live_app_url, cv_fixture_path)
@@ -509,6 +520,12 @@ def test_worker_exception_restores_ready_state(
     finally:
         release.set()
     expect(analyze).to_be_focused(timeout=_STREAM_TIMEOUT)
+    expect(page.get_by_role("alert")).to_have_text(
+        "Something went wrong. Your file is still here, so you can try again."
+    )
+    expect(page.locator("body")).not_to_contain_text("fake unexpected error")
+    expect(page.locator(".toast-body")).to_have_count(0)
+    expect(page.locator("#gander-live")).to_be_empty()
     expect(page.locator("#gander-file").get_by_label(cv_fixture_path.name)).to_be_visible()
     expect(_button(page, "Cancel")).to_be_hidden()
     expect(_button(page, "Download report")).to_be_hidden()

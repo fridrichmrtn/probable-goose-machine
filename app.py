@@ -18,7 +18,7 @@ from gradio.routes import templates
 from jinja2 import ChoiceLoader, DictLoader
 
 from gander.errors import StageFailure
-from gander.ingest import CORRUPT_MSG, UNKNOWN_MSG
+from gander.ingest import CORRUPT_MSG, PROVIDER_ERROR_MSG, UNKNOWN_MSG
 from gander.llm import check_env
 from gander.pipeline import run as pipeline_run
 from gander.report import (
@@ -155,7 +155,7 @@ _BRAND_HTML = """
 """
 _INTRO_HTML = """
 <h1>Check a CV</h1>
-<p class="gander-lead">A score, a salary range and a growth plan, usually in 15 to 30 seconds.</p>
+<p class="gander-lead">A score, a salary range and a growth plan, usually in under a minute.</p>
 """
 
 
@@ -198,7 +198,7 @@ watch("value", () => {
     const target = {
         running: { "gander-analyze": "#gander-cancel", "gander-retry": "#gander-cancel" },
         ready: { "gander-cancel": "#gander-analyze" },
-        start: { "gander-again": upload },
+        start: { "gander-again": upload, "gander-cancel": upload },
         done: { "gander-cancel": "#gander-summary" },
     }[next]?.[source?.id];
     if (!target) return;
@@ -246,7 +246,7 @@ def progress_text(report: Report) -> str | None:
 
 
 def _render_progress(filename: str, message: str, report: Report) -> str:
-    timing = "" if message == _STARTING else ". Usually takes 15 to 30 seconds."
+    timing = "" if message == _STARTING else ". Usually takes under a minute."
     return (
         f"<section><h2>Analyzing {_esc(filename)}</h2>{render_tracker(report)}"
         f'<p class="gander-meta">{message}{timing}</p></section>'
@@ -374,34 +374,49 @@ with gr.Blocks(title="Gander · CV analysis", delete_cache=(600, 3000)) as demo:
             return
 
         last_report: Report | None = None
-        async for report in pipeline_run(file_bytes, filename):
-            last_report = report
-            if isinstance(report.profile, StageFailure) or report.statuses["profile"] == "pending":
-                continue
+        try:
+            async for report in pipeline_run(file_bytes, filename):
+                last_report = report
+                if (
+                    isinstance(report.profile, StageFailure)
+                    or report.statuses["profile"] == "pending"
+                ):
+                    continue
 
-            message = progress_text(report) or message
-            current = {
-                progress: _render_progress(filename, message, report),
-                announcement: message,
-                **{block: render(report) for block, render in sections.items()},
+                message = progress_text(report) or message
+                current = {
+                    progress: _render_progress(filename, message, report),
+                    announcement: message,
+                    **{block: render(report) for block, render in sections.items()},
+                }
+                # Gradio skips outputs absent from a component-keyed dict.
+                updates = {
+                    block: html for block, html in current.items() if html != previous[block]
+                }
+                if updates:
+                    yield updates
+                previous = current
+
+            if last_report is None or not isinstance(last_report.profile, (Profile, StageFailure)):
+                raise RuntimeError("The pipeline ended before producing a profile.")
+        except Exception:
+            yield {
+                **_reset("ready"),
+                notice: render_error(
+                    "Something went wrong. Your file is still here, so you can try again."
+                ),
             }
-            # Gradio skips outputs absent from a component-keyed dict.
-            updates = {block: html for block, html in current.items() if html != previous[block]}
-            if updates:
-                yield updates
-            previous = current
+            raise
 
-        if last_report is not None and isinstance(last_report.profile, StageFailure):
-            keep_file = bool(last_report.redacted_cv_text)
+        if isinstance(last_report.profile, StageFailure):
             error = last_report.profile.user_message
+            keep_file = bool(last_report.redacted_cv_text) or error == PROVIDER_ERROR_MSG
             yield {
                 **_reset("ready" if keep_file else "start"),
                 notice: render_error(UNKNOWN_MSG if error == CORRUPT_MSG else error),
                 file_in: gr.skip() if keep_file else None,
             }
             return
-        if last_report is None or not isinstance(last_report.profile, Profile):
-            raise RuntimeError("The pipeline ended before producing a profile.")
 
         download: str | None = None
         with contextlib.suppress(OSError):

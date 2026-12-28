@@ -40,8 +40,6 @@ _COMPONENT_DISPLAY: dict[str, str] = {
     "soft_signals": "Soft",
 }
 
-_CONFIDENCE_BADGE = {"High": "High", "Medium": "Medium", "Low": "Low"}
-
 _MD_ESCAPE = str.maketrans(
     {
         "\\": "\\\\",
@@ -212,9 +210,7 @@ def _row(label: str, value: int | str, body: str) -> str:
 def _summary_salary(report: Report) -> str:
     salary = report.salary
     if isinstance(salary, StageFailure):
-        message = "Insufficient market data for this profile"
-        detail = render_error(salary.user_message) if salary.user_message != message else ""
-        return render_error(message) + '<p class="gander-meta">Confidence: Low</p>' + detail
+        return render_error(salary.user_message) + '<p class="gander-meta">Confidence: Low</p>'
     if salary is None:
         return '<p class="gander-meta">Searching for salaries…</p>'
 
@@ -293,7 +289,7 @@ def render_salary(report: Report) -> str:
             f"{_html_inline(confidence.rationale)}</p>"
         )
     elif isinstance(confidence, StageFailure):
-        error = render_error(confidence.user_message)
+        error = "<h3>Confidence</h3>" + render_error(confidence.user_message)
     else:
         why += '<p class="gander-meta">Checking how reliable this range is…</p>'
     sources = "".join(
@@ -303,8 +299,8 @@ def render_salary(report: Report) -> str:
     )
     return (
         "<section><h2>Where the salary comes from</h2>"
-        f"<div>{error}</div>{_row('How it was estimated', '', why)}"
-        f"{_row('Sources', len(salary.sources), sources)}</section>"
+        f"{_row('How it was estimated', '', why)}"
+        f"{_row('Sources', len(salary.sources), sources)}{error}</section>"
     )
 
 
@@ -386,7 +382,7 @@ def _score_section_md(score: Score | StageFailure | None, seniority_band: str | 
 
 
 def _salary_context_line_md(role: str | None, location: str | None) -> str:
-    """Markdown analogue of `_salary_context_line` (P2.2 download parity).
+    """Render the role and market caption for the Markdown salary section.
 
     Emits an italic `_role · market_` caption above the range so the portable
     archive names the role/market the estimate is anchored to, matching the HTML
@@ -429,8 +425,7 @@ def _confidence_section_md(conf: Confidence | StageFailure | None) -> str:
         return ""
     if isinstance(conf, StageFailure):
         return "## Confidence\n\n" + _failure_callout_md(conf)
-    badge = _CONFIDENCE_BADGE[conf.tier]
-    return f"## Confidence\n\n**{badge}**\n\n{_md(conf.rationale)}"
+    return f"## Confidence\n\n**{conf.tier}**\n\n{_md(conf.rationale)}"
 
 
 def _growth_section_md(growth: list[GrowthAction] | StageFailure | None) -> str:

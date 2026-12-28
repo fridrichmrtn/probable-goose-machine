@@ -687,13 +687,16 @@ def test_render_html_score_failure_keeps_other_sections() -> None:
 def test_render_html_confidence_failure_keeps_other_sections() -> None:
     failure = StageFailure(
         stage="confidence",
-        user_message="Confidence judge unavailable",
+        user_message="Could not generate this section reliably",
     )
     report = _make_report(confidence=failure, statuses=_statuses(confidence="failed"))
     out = _html(report)
     assert "80,000–120,000" in out
     assert "confidence</p>" not in out
-    assert "Confidence judge unavailable" in out
+    assert (
+        '<h3>Confidence</h3><p class="gander-error" role="alert">'
+        "Could not generate this section reliably</p>"
+    ) in out
     # Score, salary, growth still render.
     assert 'class="gander-figure"' in out
     assert "CZK" in out

@@ -25,6 +25,7 @@ SCANNED_MSG = "This appears to be a scanned PDF. Text-based PDFs and DOCX are re
 UNKNOWN_MSG = "Unable to read this file. Please upload a valid PDF or DOCX."
 DOC_MSG = "Legacy .doc is not supported. Please convert to PDF or DOCX and re-upload."
 CORRUPT_MSG = "Could not read this file. It may be corrupt or password-protected."
+PROVIDER_ERROR_MSG = "Could not generate this section reliably"
 EMPTY_MSG = "This file appears to be empty or too short to be a CV."
 LOW_EVIDENCE_MSG = (
     "We couldn't find the experience, education, or skills we look for in a CV. "
@@ -282,9 +283,7 @@ async def extract_text(file_bytes: bytes, filename: str) -> str | StageFailure:
                 )
             except LLMProviderError:
                 obs.emit("ingest", "rejected", reason="api_error", duration_ms=_ms())
-                return StageFailure(
-                    stage="ingest", user_message="Could not generate this section reliably"
-                )
+                return StageFailure(stage="ingest", user_message=PROVIDER_ERROR_MSG)
             except Exception as exc:
                 obs.emit("ingest", "rejected", reason="corrupt", duration_ms=_ms())
                 return StageFailure(

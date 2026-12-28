@@ -19,6 +19,7 @@ from gander.report import (
     render_salary,
     render_summary,
 )
+from gander.salary import _INSUFFICIENT_DATA_MSG, _RATELIMIT_MSG
 from gander.schemas import (
     Anchor,
     Profile,
@@ -53,12 +54,13 @@ def _failed_statuses() -> dict[StageName, StageStatus]:
 
 
 @pytest.mark.fast
-def test_stage_failure_does_not_block_other_stages_html() -> None:
+@pytest.mark.parametrize("salary_message", [_INSUFFICIENT_DATA_MSG, _RATELIMIT_MSG])
+def test_stage_failure_does_not_block_other_stages_html(salary_message: str) -> None:
     """Keep the plan and run details even when the score and salary fail."""
     report = Report(
         profile=_profile(),
         score=StageFailure(stage="score", user_message="Score stage hit a wall"),
-        salary=StageFailure(stage="salary", user_message="Insufficient market data"),
+        salary=StageFailure(stage="salary", user_message=salary_message),
         confidence=StageFailure(stage="confidence", user_message="Confidence judge offline"),
         growth=StageFailure(stage="growth", user_message="Plan generation failed"),
         statuses=_failed_statuses(),
@@ -68,8 +70,11 @@ def test_stage_failure_does_not_block_other_stages_html() -> None:
     assert "Score stage hit a wall" in summary
     assert "out of 100" not in summary
     assert "<h3>Market salary</h3>" in summary
-    assert "Insufficient market data for this profile" in summary
-    assert "Confidence: Low" in summary
+    salary_summary = summary.split("<h3>Market salary</h3>", 1)[1]
+    assert salary_summary.count('role="alert"') == 1
+    assert f'{salary_message}</p><p class="gander-meta">Confidence: Low</p>' in salary_summary
+    if salary_message == _RATELIMIT_MSG:
+        assert "Insufficient market data" not in salary_summary
     assert "Confidence judge offline" not in summary
     assert render_salary(report) == ""
 

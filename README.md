@@ -82,8 +82,9 @@ CV-quality caps when role, location, or score components are weak. See
 ### Observability
 
 Every stage emits structured events for duration, provider usage, token cost
-where available, and failure reasons. The UI footer surfaces total latency and
-cost for the run. See `src/gander/obs.py` and `src/gander/pipeline.py`.
+where available, and failure reasons. The report's "Limits and run details" row
+shows total latency and cost for the run. See `src/gander/obs.py` and
+`src/gander/pipeline.py`.
 
 ## Decisions
 
