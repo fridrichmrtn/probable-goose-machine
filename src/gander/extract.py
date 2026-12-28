@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 import unicodedata
 from collections.abc import Sequence
@@ -125,7 +126,7 @@ def _evidence_key(quote: str) -> str:
 def _quote_source_index(source: str, quote: str) -> int:
     """Best-effort source offset for verified anchor quotes; missing quotes sort last."""
     span = find_normalized_span(source, quote)
-    return span[0] if span is not None else len(source)
+    return span[0] if span is not None else sys.maxsize
 
 
 def _is_embedded_title(summary: str, source_lines: list[str]) -> bool:

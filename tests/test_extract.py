@@ -13,6 +13,7 @@ from gander.extract import (
     _cv_composite_score,
     _evidence_key,
     _is_embedded_title,
+    _quote_source_index,
     extract_profile,
     load_prompt,
 )
@@ -629,6 +630,15 @@ async def test_extract_normalizes_valid_but_wrong_side_entry_role(
     assert result.role_normalization_source == "experience_recovery"
     normalized = [e for e in events if e["event"] == "role_normalized"]
     assert normalized[0]["source"] == "experience_recovery"
+
+
+@pytest.mark.fast
+def test_quote_source_index_sorts_missing_after_casefold_expanded_match() -> None:
+    source = "Straße " * 20 + "\nData\n    Scientist"
+
+    assert _quote_source_index(source, "Data Scientist") < _quote_source_index(
+        source, "Missing quote"
+    )
 
 
 @pytest.mark.fast
