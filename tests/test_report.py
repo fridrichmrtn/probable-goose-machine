@@ -12,7 +12,13 @@ from __future__ import annotations
 import pytest
 
 from gander.errors import StageFailure
-from gander.report import render_html, render_markdown
+from gander.report import (
+    render_closing,
+    render_markdown,
+    render_plan,
+    render_salary,
+    render_summary,
+)
 from gander.schemas import (
     Anchor,
     Profile,
@@ -48,12 +54,7 @@ def _failed_statuses() -> dict[StageName, StageStatus]:
 
 @pytest.mark.fast
 def test_stage_failure_does_not_block_other_stages_html() -> None:
-    """Every downstream stage fails with a distinct message; render_html surfaces every callout.
-
-    Without the rest-of-report-renders promise from PRD §4.6, a renderer that
-    short-circuits on the first StageFailure would emit only one of these
-    four messages. The test asserts all four reach the HTML body.
-    """
+    """Keep the plan and run details even when the score and salary fail."""
     report = Report(
         profile=_profile(),
         score=StageFailure(stage="score", user_message="Score stage hit a wall"),
@@ -62,23 +63,21 @@ def test_stage_failure_does_not_block_other_stages_html() -> None:
         growth=StageFailure(stage="growth", user_message="Plan generation failed"),
         statuses=_failed_statuses(),
     )
-    out = render_html(report)
+    summary = render_summary(report)
+    assert "<h3>Score</h3>" in summary
+    assert "Score stage hit a wall" in summary
+    assert "out of 100" not in summary
+    assert "<h3>Market salary</h3>" in summary
+    assert "Insufficient market data for this profile" in summary
+    assert "Confidence: Low" in summary
+    assert "Confidence judge offline" not in summary
+    assert render_salary(report) == ""
 
-    # All four sections render their failure callouts.
-    assert '<h2 class="gander-h2">Score</h2>' in out
-    assert "Score stage hit a wall" in out
+    plan = render_plan(report)
+    assert '<section class="gander-plan"><h2>Steps toward a 30% raise</h2>' in plan
+    assert "Plan generation failed" in plan
 
-    assert '<h2 class="gander-h2">Salary</h2>' in out
-    assert "Insufficient market data" in out
-
-    assert '<h2 class="gander-h2">Confidence</h2>' in out
-    assert "Confidence judge offline" in out
-
-    assert '<h2 class="gander-h2">Plan</h2>' in out
-    assert "Plan generation failed" in out
-
-    # Footer still renders — it always does for a populated profile.
-    assert "How is this scored?" in out
+    assert "<summary><span>Limits and run details</span></summary>" in render_closing(report)
 
 
 @pytest.mark.fast

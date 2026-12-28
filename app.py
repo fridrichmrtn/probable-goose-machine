@@ -1,76 +1,106 @@
-"""L7 Gradio UI — file upload, stage tracker, streaming HTML report.
-
-The UI is a pure function of `Report` state: every yield from `pipeline.run`
-re-renders the tracker and the report body, both as `gr.HTML`. No UI-side state.
-All styling rides on the single global `report.STYLE` block injected once at the
-top of the page; the per-yield renderers emit only class-bearing markup.
-
-`_initial_report()` placeholder blocks are never rendered. `render_tracker`
-only reads `.statuses`, and the `gr.HTML` body is initialised empty — never with
-`render_html(_initial_report())`. Calling `render_html` on this report would
-short-circuit to a `StageFailure` callout because `report.profile` is a failure.
-The tracker is also initialised empty so the 5-pill row only appears once the
-user clicks Analyze CV (the handler's first yield calls `render_tracker`). The
-download button serves a portable markdown archive built by `render_markdown`,
-independent of the on-screen HTML.
-"""
+"""Gradio upload, analysis states, and streaming report."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import os
+import re
 import tempfile
 from collections.abc import AsyncIterator
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import gradio as gr
+from gradio.routes import templates
+from jinja2 import ChoiceLoader, DictLoader
 
 from gander.errors import StageFailure
+from gander.ingest import CORRUPT_MSG, UNKNOWN_MSG
 from gander.llm import check_env
 from gander.pipeline import run as pipeline_run
-from gander.report import STYLE, render_html, render_markdown, render_status, render_tracker
-from gander.schemas import Profile, Report
+from gander.report import (
+    REPORT_SECTIONS,
+    _esc,
+    render_closing,
+    render_error,
+    render_markdown,
+    render_tracker,
+)
+from gander.schemas import REPORT_STAGE_NAMES, Profile, Report, StageName
 
-
-def _initial_report() -> Report:
-    return Report(
-        profile=StageFailure(stage="profile", user_message="pending"),
-        score=StageFailure(stage="score", user_message="pending"),
-        salary=StageFailure(stage="salary", user_message="pending"),
-        confidence=StageFailure(stage="confidence", user_message="pending"),
-        growth=StageFailure(stage="growth", user_message="pending"),
-        statuses={
-            "profile": "pending",
-            "score": "pending",
-            "salary": "pending",
-            "confidence": "pending",
-            "growth": "pending",
-        },
+_THEME = gr.themes.Default(
+    font=[gr.themes.Font("Instrument Sans"), "Helvetica Neue", "Arial", "sans-serif"]
+).set(
+    body_background_fill="var(--g-page)",
+    body_background_fill_dark="var(--g-page)",
+    body_text_color="var(--g-fg)",
+    body_text_color_dark="var(--g-fg)",
+    button_primary_background_fill="var(--g-fg)",
+    button_primary_background_fill_dark="var(--g-fg)",
+    button_primary_background_fill_hover="var(--g-fg-muted)",
+    button_primary_background_fill_hover_dark="var(--g-fg-muted)",
+    button_primary_border_color="var(--g-fg)",
+    button_primary_border_color_dark="var(--g-fg)",
+    button_primary_border_color_hover="var(--g-fg-muted)",
+    button_primary_border_color_hover_dark="var(--g-fg-muted)",
+    button_primary_text_color="var(--g-page)",
+    button_primary_text_color_dark="var(--g-page)",
+    button_secondary_text_color="var(--g-fg)",
+    button_secondary_text_color_dark="var(--g-fg)",
+    error_background_fill="var(--g-raised)",
+    error_background_fill_dark="var(--g-raised)",
+    error_border_color="var(--g-signal)",
+    error_border_color_dark="var(--g-signal)",
+    error_text_color="var(--g-fg)",
+    error_text_color_dark="var(--g-fg)",
+    error_icon_color="var(--g-fg)",
+    error_icon_color_dark="var(--g-fg)",
+)
+_FONT_DIR = Path(str(files("gander").joinpath("fonts")))
+gr.set_static_paths([_FONT_DIR])
+_FONT_URL = f"/gradio_api/file={quote(_FONT_DIR.as_posix())}"
+_LATIN = "U+0000-00FF,U+0131,U+0152-0153,U+2000-206F,U+20AC,U+2122"
+_LATIN_EXT = "U+0100-02BA,U+1E00-1E9F"
+_FONT_CSS = "".join(
+    f'@font-face{{font-family:"{family}";{traits};font-display:swap;unicode-range:{chars};'
+    f'src:url("{_FONT_URL}/{family.replace(" ", "")}-{subset}.woff2") format("woff2")}}'
+    for family, traits in (
+        ("Instrument Sans", "font-weight:400 700;font-stretch:75% 100%"),
+        ("Instrument Serif", "font-style:italic;font-weight:400"),
     )
+    for subset, chars in (("latin", _LATIN), ("latin-ext", _LATIN_EXT))
+)
+LAUNCH_KWARGS: dict[str, Any] = {
+    "theme": _THEME,
+    "css": _FONT_CSS + files("gander").joinpath("ui.css").read_text(encoding="utf-8"),
+    "footer_links": [],
+    "max_file_size": "10mb",
+}
 
-
-def _read_error_report(user_message: str) -> Report:
-    """Report for pre-pipeline read failures (no file selected, OSError).
-
-    Profile is marked failed with the user-facing message; downstream stages
-    stay skipped so the tracker shows where the pipeline stopped.
-    """
-    failure = StageFailure(stage="profile", user_message=user_message)
-    return Report(
-        profile=failure,
-        score=None,
-        salary=None,
-        confidence=None,
-        growth=None,
-        statuses={
-            "profile": "failed",
-            "score": "skipped",
-            "salary": "skipped",
-            "confidence": "skipped",
-            "growth": "skipped",
-        },
+# Gradio 6.14's page templates add Google Fonts preconnects and a CDN script
+# for iframe resizing independently of the theme. Keep the standalone page local.
+_EXTERNAL_TAGS = re.compile(
+    r'<link\s+rel="preconnect"\s+href="https://fonts\.(?:googleapis|gstatic)\.com"[^>]*>\s*'
+    r'|<script\s+src="https://cdnjs\.cloudflare\.com/ajax/libs/iframe-resizer/'
+    r'[^"]+"[^>]*></script>\s*'
+)
+_TEMPLATE_LOADER = templates.env.loader
+if _TEMPLATE_LOADER is not None:
+    templates.env.loader = ChoiceLoader(
+        [
+            DictLoader(
+                {
+                    name: _EXTERNAL_TAGS.sub(
+                        "", _TEMPLATE_LOADER.get_source(templates.env, name)[0]
+                    )
+                    for name in ("frontend/index.html", "frontend/share.html")
+                }
+            ),
+            _TEMPLATE_LOADER,
+        ]
     )
 
 
@@ -88,8 +118,7 @@ _last_report_path: str | None = None
 def _write_report_md(body: str) -> str:
     """Materialize the already-rendered report `body` to a temp .md file.
 
-    Takes the body the streaming loop already rendered rather than re-rendering
-    from the `Report`, so a completed run renders its markdown exactly once.
+    Takes the completed run's Markdown, generated once from the final report.
     `delete=False` because Gradio's DownloadButton streams the file from disk
     after this returns. May raise OSError (disk full, read-only temp dir); the
     caller degrades to no-download rather than letting it break completion.
@@ -110,275 +139,333 @@ def _write_report_md(body: str) -> str:
     return path
 
 
-_HERO_CSS = """<style>
-#gander-app { max-width: 60rem; margin-inline: auto; }
-.gander-hero {
-  margin: 0.75rem 0 1.5rem; font-family: system-ui, sans-serif;
-  display: flex; flex-wrap: wrap; align-items: center; gap: 1rem;
-}
-.gander-hero .mascot { width: 48px; height: 48px; flex-shrink: 0; color: var(--g-fg-muted); }
-.gander-hero .text { display: flex; flex-direction: column; gap: 0.25rem; }
-/* Hero colors consume the report's --g-* tokens (defined in report.STYLE, injected
-   globally) so the wordmark follows the SAME theme as the rest of the page. The
-   old hard-coded #475467 + a private prefers-color-scheme block desynced from the
-   token theme: a dark-OS viewer of the light theme got white-on-white text. */
-.gander-hero h1 {
-  margin: 0; font-size: var(--g-text-xl); line-height: 1.2;
-  font-weight: 600; letter-spacing: -0.01em; color: var(--g-fg);
-}
-.gander-hero p {
-  margin: 0; color: var(--g-fg-muted); font-size: var(--g-text-base); line-height: 1.5;
-}
-.gander-caption {
-  color: var(--g-fg-muted); font-size: var(--g-text-sm);
-  line-height: 1.55; margin: 0.5rem 0 1.25rem;
-}
-.gander-caption .privacy { display: block; margin-top: 0.35rem; color: var(--g-fg-subtle); }
-/* Space the action row below the caption (not the primary button alone, which
-   left Cancel 8px misaligned beside Analyze); center both buttons vertically. */
-#gander-app .gander-actions { margin-top: 0.5rem; align-items: center; }
-button.primary, .gradio-container button.primary {
-  background: #92400e !important; border-color: #92400e !important; color: #ffffff !important;
-}
-button.primary:hover, .gradio-container button.primary:hover {
-  background: #7c2d12 !important; border-color: #7c2d12 !important;
-}
-button.primary:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
-button.primary:disabled,
-.gradio-container button.primary:disabled {
-  /* Light disabled state: #7c2d12 on #fed7aa ~6.5:1 (was #fff on #fdba74 = 1.69:1,
-     WCAG 1.4.3 fail). opacity stays 1 so the rendered ratio matches the raw pair —
-     blending against the page would erode it. The lighter peach + not-allowed
-     cursor still reads as disabled. */
-  background: #fed7aa !important; border-color: #fed7aa !important;
-  color: #7c2d12 !important; cursor: not-allowed; opacity: 1;
-}
-/* Theme is single-source on `body.dark` (see report.STYLE): hero text is token-driven
-   and the brand-colored disabled button overrides via `body.dark` alone. A prior
-   OS-keyed `prefers-color-scheme: dark` copy restyled the button on a dark OS even when
-   Gradio rendered the light page — the same desync the report tokens had. */
-body.dark button.primary:disabled,
-body.dark .gradio-container button.primary:disabled {
-  background: #7c2d12 !important; border-color: #7c2d12 !important;
-  color: #fed7aa !important; opacity: 0.7;
-}
-@media (max-width: 40rem) {
-  /* #gander-app has no padding of its own; on phones the host gutter can be ~0,
-     leaving cards against the viewport edge. Guarantee a 1rem inset. */
-  #gander-app { padding-inline: 1rem; }
-}
-</style>"""
-
-_HERO_HTML = """
-<div class="gander-hero">
-  <svg class="mascot" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"
+_BRAND_HTML = """
+<div class="gander-brand">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"
        stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"
-       role="img" aria-label="Gander logo: a goose with a monocle">
-    <title>Gander</title>
+       aria-hidden="true">
     <circle cx="34" cy="22" r="11"/>
     <path d="M45 19 L 58 22 L 45 26"/>
     <path d="M28 32 C 22 38, 30 46, 22 52 C 18 55, 14 56, 11 57"/>
     <circle cx="34" cy="22" r="1.4" fill="currentColor" stroke="none"/>
     <path d="M43 30 Q 45 35 41 38" stroke-dasharray="1.5 2"/>
   </svg>
-  <div class="text">
-    <h1>Gander</h1>
-    <p>Take a closer look at any CV.</p>
-  </div>
+  <span>Gander</span>
 </div>
+"""
+_INTRO_HTML = """
+<h1>Check a CV</h1>
+<p class="gander-lead">A score, a salary range and a growth plan, usually in 15 to 30 seconds.</p>
 """
 
 
-# Fail fast at MODULE scope, before the UI is built: a missing
-# OPENROUTER_API_KEY must stop the deploy here instead of surfacing as a
-# confusing 401 on the first request. `GANDER_SKIP_ENV_CHECK=1` lets keyless tooling import the
-# module (e.g. `python -c "import app"` smoke checks); unit tests never import
-# `app`, and constructing LLMClient stays cheap and key-free.
+_PRIVACY_HTML = (
+    "<p>Choosing a file uploads it. PDF pages go to OpenRouter unredacted. "
+    "Uploads are deleted within an hour.</p>"
+    "<details><summary>Where the CV goes</summary><ul>"
+    "<li>PDF pages go to OpenRouter as unredacted images, to be transcribed.</li>"
+    "<li>The CV text is redacted, then goes to OpenRouter for analysis.</li>"
+    "<li>Web search engines receive the detected role and market to find salaries. "
+    "Queries may also include the detected city.</li>"
+    "<li>Choosing a file uploads it to Gander. Uploads are deleted within an hour.</li></ul>"
+    "</details>"
+)
+
+_STARTING = "Starting. This can take longer when Gander is busy."
+_READING = "Reading the CV"
+_CANCELLED = "Analysis cancelled. The partial report was discarded."
+_PROGRESS_TEXT: dict[tuple[StageName, ...], str] = {
+    ("score", "salary"): "Scoring the CV and searching for salaries",
+    ("score",): "Scoring the CV",
+    ("salary",): "Searching for salaries",
+    ("confidence", "growth"): "Checking the salary data and writing the plan",
+    ("confidence",): "Checking the salary data",
+    ("growth",): "Writing the plan",
+}
+
+# The state marker stays mounted across updates. Remember focus before the
+# state change and move it only if that control has disappeared.
+_STATE_JS = """
+let focused = document.activeElement;
+document.addEventListener("focusin", (event) => { focused = event.target; });
+document.addEventListener("pointerdown", (event) => {
+    if (!focused?.contains(event.target)) focused = null;
+});
+watch("value", () => {
+    const next = element.querySelector("[data-state]")?.dataset.state;
+    const source = focused;
+    const upload = '#gander-file button[aria-label^="Click to upload"]';
+    const target = {
+        running: { "gander-analyze": "#gander-cancel", "gander-retry": "#gander-cancel" },
+        ready: { "gander-cancel": "#gander-analyze" },
+        start: { "gander-again": upload },
+        done: { "gander-cancel": "#gander-summary" },
+    }[next]?.[source?.id];
+    if (!target) return;
+    requestAnimationFrame(() => {
+        if (source.getClientRects().length === 0 &&
+            [document.body, source].includes(document.activeElement)) {
+            document.querySelector(target)?.focus({ preventScroll: true });
+        }
+    });
+});
+"""
+
+
+# Gradio patches attributes on incoming HTML, including the native open state.
+# Remember it on the existing nodes, so a reset starts with closed rows again.
+_ROWS_JS = """
+const openRows = new WeakSet();
+element.addEventListener("toggle", ({ target }) => {
+    if (!(target instanceof HTMLDetailsElement)) return;
+    if (target.open) openRows.add(target);
+    else openRows.delete(target);
+}, true);
+watch("value", () => {
+    for (const row of element.querySelectorAll("details")) {
+        if (openRows.has(row)) row.open = true;
+    }
+});
+"""
+
+
+def _state(name: str, *, retry: bool = False, download: bool = False) -> str:
+    report = " data-report" if name in ("running", "done") else ""
+    controls = (" data-retry" if retry else "") + (" data-download" if download else "")
+    return f'<i hidden data-state="{name}"{report}{controls}></i>'
+
+
+def progress_text(report: Report) -> str | None:
+    if report.statuses["profile"] == "running":
+        return "Finding role and location" if report.redacted_cv_text else _READING
+    running = tuple(stage for stage in REPORT_STAGE_NAMES if report.statuses[stage] == "running")
+    if any(status == "pending" for status in report.statuses.values()) and not running:
+        # The pipeline yields between the end of one phase and the start of the next.
+        return None
+    return _PROGRESS_TEXT.get(running, "Finishing the report")
+
+
+def _render_progress(filename: str, message: str, report: Report) -> str:
+    timing = "" if message == _STARTING else ". Usually takes 15 to 30 seconds."
+    return (
+        f"<section><h2>Analyzing {_esc(filename)}</h2>{render_tracker(report)}"
+        f'<p class="gander-meta">{message}{timing}</p></section>'
+    )
+
+
+# Keyless test and tooling imports opt out of the module-level deploy check.
 if os.environ.get("GANDER_SKIP_ENV_CHECK") != "1":
     check_env()
 
 
-# Gradio keeps every upload on disk until the process exits unless told otherwise.
-# Sweep every 10 min, drop files older than 50 min: gone within the hour the
-# privacy copy below promises, but still there for a re-run on the same upload.
+# Sweep every 10 min and drop files older than 50 min, as promised on the page.
 with gr.Blocks(title="Gander · CV analysis", delete_cache=(600, 3000)) as demo:
     with gr.Column(elem_id="gander-app"):
-        # One top-of-page <style>: hero CSS + the global report/tracker STYLE.
-        # Injected once so per-yield renderers emit only class-bearing markup.
-        gr.HTML(_HERO_CSS + STYLE + _HERO_HTML)
-        file_in = gr.File(file_types=[".pdf", ".docx"], label="Your CV", type="filepath")
+        gr.HTML(_BRAND_HTML, elem_classes="gander-copy")
+        state = gr.HTML(_state("start"), elem_id="gander-state", js_on_load=_STATE_JS)
+        # Keep the live node mounted while its text changes.
         gr.HTML(
-            '<p class="gander-caption">PDF or DOCX, max 10 MB. '
-            "OpenRouter receives redacted CV text for analysis and "
-            "unredacted PDF page images for transcription. We send "
-            "the detected role and market to web search engines for salary data. "
-            "Queries may also include the detected city."
-            '<span class="privacy">Uploads are deleted within an hour.</span></p>'
+            '<p id="gander-live" role="status" aria-live="polite" aria-atomic="true"></p>',
+            elem_classes="gander-sr-only",
         )
-        with gr.Row(elem_classes=["gander-actions"]):
-            run_btn = gr.Button("Analyze CV", variant="primary", interactive=False)
-            cancel_btn = gr.Button("Cancel", variant="secondary", visible=False)
-        tracker_html = gr.HTML(value="", visible=False, elem_classes=["gander-output"])
-        report_html = gr.HTML(value="", visible=False, elem_classes=["gander-output"])
-        download_btn = gr.DownloadButton(
-            "Download report (.md)", visible=False, elem_classes=["gander-output"]
+        announcement = gr.HTML(
+            "",
+            elem_id="gander-announcement",
+            html_template="",
+            js_on_load="""
+                watch("value", () => {
+                    document.querySelector("#gander-live").textContent = props.value;
+                });
+            """,
+        )
+        gr.HTML(_INTRO_HTML, elem_classes=["gander-copy", "on-setup"])
+        notice = gr.HTML(
+            "", elem_id="gander-notice", elem_classes=["gander-copy", "on-setup", "gander-optional"]
+        )
+        file_in = gr.File(
+            file_types=[".pdf", ".docx"],
+            label="CV file",
+            show_label=False,
+            type="filepath",
+            height=176,
+            elem_id="gander-file",
+            elem_classes="on-setup",
+        )
+        run_btn = gr.Button(
+            "Analyze CV", variant="primary", elem_id="gander-analyze", elem_classes="gander-button"
+        )
+        gr.HTML(_PRIVACY_HTML, elem_classes=["gander-copy", "on-setup", "gander-privacy"])
+        progress = gr.HTML(
+            "", elem_id="gander-progress", elem_classes=["gander-copy", "on-running"]
+        )
+        cancel_btn = gr.Button(
+            "Cancel", elem_id="gander-cancel", elem_classes=["gander-button", "on-running"]
         )
 
-    def _on_file_change(
-        file_path: str | None,
-    ) -> tuple[Any, Any, Any, Any, Any]:
-        # Toggle the run button and clear any prior run's output so a stale
-        # report can't sit under a freshly chosen file. Also hide a dangling
-        # Cancel button if the user picks a new file mid-run.
-        return (
-            gr.Button(interactive=file_path is not None),
-            gr.update(value="", visible=False),
-            gr.update(value="", visible=False),
-            gr.update(value=None, visible=False),
-            gr.update(visible=False),
-        )
-
-    # NOTE: the `file_in.change(...)` wiring is registered *after* `run_event`
-    # below so it can pass `cancels=[run_event]` — choosing a new file mid-run
-    # must abort the in-flight pipeline (A2 then propagates the cancel into its
-    # child tasks), not just clear the UI while the old run keeps streaming the
-    # previous CV's report into the download button.
-
-    # Yield order matches the run_btn.click outputs list below:
-    # (tracker_html, report_html, download_btn, cancel_btn).
-    _DOWNLOAD_IDLE = gr.update(visible=False)
-    _CANCEL_SHOWN = gr.update(visible=True)
-    _CANCEL_HIDDEN = gr.update(visible=False)
-
-    async def handle(
-        file_path: str | None,
-    ) -> AsyncIterator[tuple[Any, Any, Any, Any]]:
-        if file_path is None:
-            failed = _read_error_report("Select a CV first.")
-            yield (
-                gr.update(visible=True, value=render_tracker(failed)),
-                gr.update(visible=True, value=render_html(failed)),
-                _DOWNLOAD_IDLE,
-                _CANCEL_HIDDEN,
+        gr.HTML("<h1>CV report</h1>", elem_classes=["gander-sr-only", "on-done"])
+        summary = gr.HTML("", elem_classes=["gander-copy", "on-report", "gander-optional"])
+        with gr.Row(elem_classes=["gander-actions", "on-done"]):
+            download_btn = gr.DownloadButton(
+                "Download report",
+                variant="primary",
+                elem_id="gander-download",
+                elem_classes="gander-button",
             )
+            again_btn = gr.Button(
+                "Analyze another CV", elem_id="gander-again", elem_classes="gander-button"
+            )
+            retry_btn = gr.Button("Try again", elem_id="gander-retry", elem_classes="gander-button")
+
+        sections = {summary: REPORT_SECTIONS[0]} | {
+            gr.HTML(
+                "",
+                elem_classes=["gander-copy", "on-report", "gander-optional"],
+                js_on_load=_ROWS_JS,
+            ): render
+            for render in REPORT_SECTIONS[1:]
+        }
+        closing = gr.HTML("", elem_classes=["gander-copy", "on-done"])
+    outputs = [state, notice, progress, announcement, download_btn, *sections, closing, file_in]
+
+    def _reset(name: str) -> dict[Any, Any]:
+        return {
+            state: _state(name),
+            notice: "",
+            progress: "",
+            announcement: "",
+            download_btn: None,
+            closing: "",
+            **dict.fromkeys(sections, ""),
+        }
+
+    def _on_start(file_path: str | None) -> dict[Any, Any]:
+        if not file_path:
+            return _reset("start")
+        pending = Report(statuses={stage: "pending" for stage in REPORT_STAGE_NAMES})
+        return {
+            **_reset("running"),
+            progress: _render_progress(Path(file_path).name, _STARTING, pending),
+            announcement: _STARTING,
+        }
+
+    async def handle(file_path: str | None) -> AsyncIterator[dict[Any, Any]]:
+        if not file_path:
+            yield {**_reset("start"), notice: render_error("Select a CV first.")}
             return
+
+        filename = Path(file_path).name
+        reading = Report(statuses={stage: "pending" for stage in REPORT_STAGE_NAMES})
+        reading.statuses["profile"] = "running"
+        message = _READING
+        previous = {
+            progress: _render_progress(filename, message, reading),
+            announcement: message,
+            **dict.fromkeys(sections, ""),
+        }
+        yield previous
         try:
             file_bytes = await asyncio.to_thread(Path(file_path).read_bytes)
         except OSError:
-            failed = _read_error_report(
-                "Unable to read this file. Please upload a valid PDF or DOCX."
-            )
-            yield (
-                gr.update(visible=True, value=render_tracker(failed)),
-                gr.update(visible=True, value=render_html(failed)),
-                _DOWNLOAD_IDLE,
-                _CANCEL_HIDDEN,
-            )
+            yield {
+                **_reset("start"),
+                notice: render_error(UNKNOWN_MSG),
+                file_in: None,
+            }
             return
-        filename = Path(file_path).name
-
-        # Acknowledge the click before pipeline_run yields its first state — cold-start
-        # silence reads as breakage (PRD §8). Show Cancel for the duration of the run.
-        reading_report = _initial_report()
-        reading_report.statuses["profile"] = "running"
-        reading_copy = render_status(
-            "Transcribing PDF…" if filename.lower().endswith(".pdf") else "Reading DOCX…"
-        )
-        yield (
-            gr.update(visible=True, value=render_tracker(reading_report)),
-            gr.update(visible=True, value=reading_copy),
-            _DOWNLOAD_IDLE,
-            _CANCEL_SHOWN,
-        )
 
         last_report: Report | None = None
         async for report in pipeline_run(file_bytes, filename):
             last_report = report
-            # Pending reports can carry a StageFailure placeholder. Use the
-            # tracker status to distinguish it from a completed failure.
-            if isinstance(report.profile, Profile) or report.statuses["profile"] == "failed":
-                body = render_html(report)
-            elif report.statuses["profile"] == "running" and not report.redacted_cv_text:
-                body = reading_copy
-            elif report.statuses["profile"] == "running":
-                body = render_status("Extracting profile…")
-            else:
-                body = render_status("Generating report…")
-            yield (
-                gr.update(visible=True, value=render_tracker(report)),
-                gr.update(visible=True, value=body),
-                _DOWNLOAD_IDLE,
-                _CANCEL_SHOWN,
-            )
+            if isinstance(report.profile, StageFailure) or report.statuses["profile"] == "pending":
+                continue
 
-        # Offer the download only for a report that actually rendered a body
-        # (profile resolved to a real Profile, not a top-level failure callout).
-        # The download is a portable markdown archive serialized from the final
-        # report — independent of the on-screen HTML in `body`. Tracker and body
-        # keep their last values; only reveal the download and hide Cancel now
-        # that the run is done.
-        if last_report is not None and isinstance(last_report.profile, Profile):
-            try:
-                download = gr.update(
-                    visible=True, value=_write_report_md(render_markdown(last_report))
-                )
-            except OSError:
-                # A disk failure writing the artifact must not break graceful
-                # completion — degrade to no-download, report stays on screen.
-                download = _DOWNLOAD_IDLE
-        else:
-            download = _DOWNLOAD_IDLE
-        yield (gr.update(), gr.update(), download, _CANCEL_HIDDEN)
+            message = progress_text(report) or message
+            current = {
+                progress: _render_progress(filename, message, report),
+                announcement: message,
+                **{block: render(report) for block, render in sections.items()},
+            }
+            # Gradio skips outputs absent from a component-keyed dict.
+            updates = {block: html for block, html in current.items() if html != previous[block]}
+            if updates:
+                yield updates
+            previous = current
 
-    run_event = run_btn.click(
-        handle,
-        inputs=[file_in],
-        outputs=[tracker_html, report_html, download_btn, cancel_btn],
+        if last_report is not None and isinstance(last_report.profile, StageFailure):
+            keep_file = bool(last_report.redacted_cv_text)
+            error = last_report.profile.user_message
+            yield {
+                **_reset("ready" if keep_file else "start"),
+                notice: render_error(UNKNOWN_MSG if error == CORRUPT_MSG else error),
+                file_in: gr.skip() if keep_file else None,
+            }
+            return
+        if last_report is None or not isinstance(last_report.profile, Profile):
+            raise RuntimeError("The pipeline ended before producing a profile.")
+
+        download: str | None = None
+        with contextlib.suppress(OSError):
+            download = _write_report_md(render_markdown(last_report))
+        yield {
+            state: _state(
+                "done",
+                retry="failed" in last_report.statuses.values(),
+                download=download is not None,
+            ),
+            announcement: "Report ready",
+            progress: "",
+            download_btn: download,
+            closing: render_closing(last_report),
+        }
+
+    start_event = gr.on(
+        [run_btn.click, retry_btn.click],
+        _on_start,
+        file_in,
+        outputs,
+        queue=False,
         show_progress="hidden",
     )
-
-    def _on_cancel() -> tuple[Any, Any, Any, Any, Any]:
-        # `cancels=[run_event]` kills the generator before its final yield, so
-        # the tracker/report freeze mid-run with the Cancel button dangling and
-        # no "cancelled" signal. Settle the UI explicitly: clear the stale
-        # tracker, replace the partial body with a clear cancelled message, hide
-        # the (never-populated) download and Cancel buttons, and re-enable Run.
-        # Outputs order: tracker_html, report_html, download_btn, cancel_btn, run_btn.
-        return (
-            gr.update(value="", visible=False),
-            gr.update(
-                value=render_status(
-                    "Run cancelled. The partial output was discarded.", working=False
-                ),
-                visible=True,
-            ),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.Button(interactive=True),
+    run_event = start_event.success(
+        handle, file_in, outputs, show_progress="hidden", show_progress_on=progress
+    )
+    # Gradio reports cancellation as a failure too. Only restore the layout
+    # here, leaving the Cancel or upload handler's message alone.
+    for event in (start_event, run_event):
+        event.failure(
+            lambda path: _state("ready" if path else "start"),
+            file_in,
+            state,
+            queue=False,
+            show_progress="hidden",
         )
 
-    cancel_btn.click(
-        _on_cancel,
-        inputs=None,
-        outputs=[tracker_html, report_html, download_btn, cancel_btn, run_btn],
-        cancels=[run_event],
-    )
+    def _on_cancel() -> dict[Any, Any]:
+        return {
+            **_reset("ready"),
+            notice: f'<p class="gander-meta">{_CANCELLED}</p>',
+            announcement: _CANCELLED,
+        }
 
-    # Registered last so it can cancel `run_event`: a new upload mid-run aborts
-    # the in-flight pipeline before clearing the UI, otherwise the old generator
-    # keeps streaming and would repopulate the download with the prior CV's
-    # report. Mirrors how `cancel_btn.click` cancels the same event above.
-    file_in.change(
-        _on_file_change,
-        inputs=[file_in],
-        outputs=[run_btn, tracker_html, report_html, download_btn, cancel_btn],
+    cancel_btn.click(
+        _on_cancel, outputs=outputs, cancels=[run_event], queue=False, show_progress="hidden"
+    )
+    again_btn.click(
+        lambda: {**_reset("start"), file_in: None},
+        outputs=outputs,
+        queue=False,
         show_progress="hidden",
+    )
+    gr.on(
+        [file_in.upload, file_in.clear],
+        lambda path: _reset("ready" if path else "start"),
+        file_in,
+        outputs,
         cancels=[run_event],
+        queue=False,
+        show_progress="hidden",
     )
 
 
 if __name__ == "__main__":
-    # check_env() already ran at module scope above.
-    # 2 concurrent pipeline runs, 4 queued — caps LLM-budget blast radius from
-    # simultaneous users rather than CPU.
-    demo.queue(max_size=4, default_concurrency_limit=2).launch(max_file_size="10mb")
+    demo.queue(max_size=4, default_concurrency_limit=2).launch(**LAUNCH_KWARGS)

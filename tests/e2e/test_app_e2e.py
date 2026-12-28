@@ -1,360 +1,594 @@
-"""Browser e2e tests for the Gander Gradio UI.
-
-All tests are sync (not async) to avoid conflicts between pytest-asyncio's
-event loop and the Gradio server thread. The `page` fixture from
-pytest-playwright is synchronous; the Gradio server runs in its own thread
-launched by `demo.launch(prevent_thread_lock=True)`.
-"""
+"""Browser coverage for the Gander upload, streaming, and report workflow."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
+from threading import Event
+from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Browser, Locator, Page, Response, expect
 
-from tests._fakes import _LONG_EVIDENCE_QUOTE
+from gander import ingest, pipeline
+from gander.errors import StageFailure
+from gander.schemas import Report
+from tests._fakes import (
+    _LONG_EVIDENCE_QUOTE,
+    fake_confidence,
+    fake_profile,
+    fake_salary,
+    fake_score,
+)
 
 pytestmark = pytest.mark.e2e
 
-# Generous timeout for the full pipeline streaming run. Stages each sleep 50ms
-# (e2e_delays=True in conftest), so the full run takes ~350ms; 30s leaves
-# ample headroom for SSE delivery latency and DOM update cycles.
-_STREAM_TIMEOUT = 30_000  # ms
+_STREAM_TIMEOUT = 10_000
+_BAD_FILE = "Unable to read this file. Please upload a valid PDF or DOCX."
+_SCANNED_FILE = "This appears to be a scanned PDF. Text-based PDFs and DOCX are required."
+_MODEL_ERROR = "Could not generate this section reliably"
+_CANCELLED = "Analysis cancelled. The partial report was discarded."
+_STARTING = "Starting. This can take longer when Gander is busy."
 
 
-def test_page_loads(page: Page, live_app_url: str) -> None:
-    """The page renders the hero heading, tagline, and file upload control."""
+def _button(page: Page, name: str) -> Locator:
+    return page.get_by_role("button", name=name, exact=True)
+
+
+def _row(page: Page, label: str) -> Locator:
+    summary = page.locator("summary").filter(has=page.get_by_text(label, exact=True))
+    return page.locator("details.gander-row").filter(has=summary)
+
+
+def _upload(page: Page, url: str, file: Path | dict) -> None:
+    page.goto(url)
+    page.locator("input[type=file]").set_input_files(str(file) if isinstance(file, Path) else file)
+    expect(_button(page, "Analyze CV")).to_be_visible(timeout=_STREAM_TIMEOUT)
+
+
+def _finish(page: Page, url: str, file: Path) -> None:
+    _upload(page, url, file)
+    _button(page, "Analyze CV").click()
+    expect(_button(page, "Analyze another CV")).to_be_visible(timeout=_STREAM_TIMEOUT)
+
+
+async def _wait(gate: Event) -> None:
+    while not gate.is_set():
+        await asyncio.sleep(0.01)
+
+
+def test_page_loads_and_analyze_is_gated(
+    page: Page, live_app_url: str, cv_fixture_path: Path
+) -> None:
     page.goto(live_app_url)
+    heading = "Check a CV"
+    expect(page.get_by_role("heading", name=heading, level=1)).to_be_visible()
+    expect(page.locator(".gander-brand")).to_have_text("Gander")
+    expect(
+        page.get_by_text("A score, a salary range and a growth plan", exact=False)
+    ).to_be_visible()
+    expect(page.locator("input[type=file]")).to_be_attached()
+    expect(_button(page, "Analyze CV")).to_be_hidden()
+    privacy = page.get_by_text(
+        "Choosing a file uploads it. PDF pages go to OpenRouter unredacted. "
+        "Uploads are deleted within an hour.",
+        exact=True,
+    )
+    expect(privacy).to_be_in_viewport()
+    privacy_toggle = page.locator("summary", has_text="Where the CV goes")
+    disclosure = page.get_by_text("Choosing a file uploads it to Gander.", exact=False)
+    expect(disclosure).to_be_hidden()
+    privacy_toggle.click()
+    expect(disclosure).to_be_visible()
+    privacy_toggle.click()
+    assert page.get_by_role("contentinfo").count() == 0
 
-    # Hero heading and tagline from _HERO_HTML in app.py.
-    expect(page.get_by_role("heading", name="Gander")).to_be_visible()
-    expect(page.get_by_text("Take a closer look at any CV.")).to_be_visible()
+    page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
+    analyze = _button(page, "Analyze CV")
+    expect(analyze).to_be_visible(timeout=_STREAM_TIMEOUT)
+    expect(analyze).to_be_enabled()
+    expect(privacy).to_be_in_viewport()
+    expect(page.locator("#gander-file a[download]")).to_be_hidden()
 
-    # The file input is present (Gradio renders it inside a label).
+    upload_box = page.locator("#gander-file").bounding_box()
+    analyze_box = analyze.bounding_box()
+    assert upload_box is not None and analyze_box is not None
+    assert analyze_box["height"] >= 44
+    assert analyze_box["width"] < upload_box["width"]
+    assert analyze.evaluate("el => getComputedStyle(el).paddingInlineStart") == "20px"
+    assert analyze_box["x"] == pytest.approx(upload_box["x"], abs=1)
+    for width in (390, 320):
+        page.set_viewport_size({"width": width, "height": 844})
+        upload_box = page.locator("#gander-file").bounding_box()
+        analyze_box = analyze.bounding_box()
+        assert upload_box is not None and analyze_box is not None
+        assert analyze_box["width"] == pytest.approx(upload_box["width"], abs=1)
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        expect(privacy).to_be_in_viewport(ratio=1)
+
+    _button(page, "Clear").click()
+    expect(analyze).to_be_hidden()
     expect(page.locator("input[type=file]")).to_be_attached()
 
 
-def test_analyze_button_gating(page: Page, live_app_url: str, cv_fixture_path: Path) -> None:
-    """Analyze CV is disabled until a file is chosen, then becomes enabled."""
+def test_instrument_fonts_load_with_only_local_requests(page: Page, live_app_url: str) -> None:
+    request_urls: list[str] = []
+    responses: list[Response] = []
+    page.on("request", lambda request: request_urls.append(request.url))
+    page.on("response", lambda response: responses.append(response))
     page.goto(live_app_url)
+    expect(page.get_by_role("heading", name="Check a CV")).to_be_visible()
+    fonts = page.evaluate(
+        """async () => {
+            const faces = await Promise.all([
+                document.fonts.load('400 17px "Instrument Sans"', 'Gander č'),
+                document.fonts.load('italic 400 25px "Instrument Serif"', 'Gander č')
+            ]);
+            await document.fonts.ready;
+            return faces.flat().map(face => [face.family, face.status]);
+        }"""
+    )
+    assert fonts == [["Instrument Sans", "loaded"]] * 2 + [["Instrument Serif", "loaded"]] * 2
+    origin = urlsplit(live_app_url).netloc
+    assert not [url for url in request_urls if urlsplit(url).netloc != origin]
+    for link in page.locator('link[rel="preconnect"], link[rel="dns-prefetch"]').all():
+        assert urlsplit(link.get_attribute("href") or "").netloc in ("", origin)
+    font_responses = {
+        response.url.rsplit("/", 1)[-1]: response
+        for response in responses
+        if response.request.resource_type == "font"
+    }
+    assert font_responses.keys() == {
+        f"Instrument{family}-{subset}.woff2"
+        for family in ("Sans", "Serif")
+        for subset in ("latin", "latin-ext")
+    }
+    for response in font_responses.values():
+        assert response.status == 200
+        assert response.body().startswith(b"wOF2")
 
-    analyze_btn = page.get_by_role("button", name="Analyze CV")
-    expect(analyze_btn).to_be_disabled()
 
-    # Set the file on the hidden <input type=file> inside the gr.File component.
+def test_finished_report_and_markdown_download(
+    page: Page, live_app_url: str, cv_fixture_path: Path
+) -> None:
+    _finish(page, live_app_url, cv_fixture_path)
+
+    expect(page.get_by_role("heading", name="CV report", level=1)).to_be_attached()
+    expect(page.get_by_role("heading", name="Check a CV")).to_be_hidden()
+    expect(page.locator(".gander-brand")).to_have_text("Gander")
+    expect(page.get_by_role("heading", name="Score", exact=True)).to_be_visible()
+    expect(page.locator(".gander-figure").first).to_contain_text("74 out of 100")
+    expect(page.get_by_role("heading", name="How the score adds up")).to_be_visible()
+    expect(page.get_by_text("85,000–130,000 CZK", exact=True)).to_be_visible()
+    expect(page.get_by_text("per month · High confidence")).to_be_visible()
+    sources = _row(page, "Sources")
+    expect(sources.locator("summary")).to_be_visible()
+    expect(page.locator("details.gander-row[open]")).to_have_count(0)
+    sources.locator("summary").click()
+    expect(page.get_by_role("link", name="platy.cz")).to_have_attribute(
+        "rel", "noopener noreferrer"
+    )
+    expect(page.get_by_role("heading", name="Steps toward a 30% raise")).to_be_visible()
+    expect(page.locator(".gander-tracker")).to_have_count(0)
+    expect(_button(page, "Try again")).to_be_hidden()
+
+    limits = _row(page, "Limits and run details")
+    assert limits.get_attribute("open") is None
+    expect(limits.locator("summary")).to_have_text("Limits and run details")
+    expect(limits).to_contain_text("LLM time (sum)")
+    assert page.locator(
+        "#gander-summary, #gander-download, .on-report h2, details.gander-row:last-child"
+    ).evaluate_all(
+        """nodes => {
+            const start = nodes.findIndex(node => node.id === "gander-summary");
+            const actions = nodes.findIndex(node => node.id === "gander-download");
+            const score = nodes.findIndex(node => node.textContent === "How the score adds up");
+            return start < actions && actions < score &&
+                nodes.at(-1)?.querySelector("summary")?.textContent === "Limits and run details";
+        }"""
+    )
+
+    with page.expect_download() as downloaded:
+        _button(page, "Download report").click()
+    assert downloaded.value.suggested_filename.endswith(".md")
+    markdown = downloaded.value.path().read_text(encoding="utf-8")
+    assert "## Score: 74/100" in markdown
+    assert "## About this report" in markdown
+
+
+def test_first_screen_has_score_and_salary(
+    page: Page, live_app_url: str, cv_fixture_path: Path
+) -> None:
+    page.set_viewport_size({"width": 1440, "height": 900})
+    _finish(page, live_app_url, cv_fixture_path)
+    assert page.evaluate("window.scrollY") == 0
+    expect(page.locator(".gander-figure").first).to_be_in_viewport(ratio=1)
+    expect(page.get_by_text("85,000–130,000 CZK", exact=True)).to_be_in_viewport(ratio=1)
+
+    download = _button(page, "Download report").bounding_box()
+    again = _button(page, "Analyze another CV").bounding_box()
+    assert download is not None and again is not None
+    assert download["y"] == pytest.approx(again["y"], abs=1)
+    assert download["height"] == pytest.approx(again["height"], abs=1)
+    for width in (390, 320):
+        page.set_viewport_size({"width": width, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+
+
+def test_report_headings_and_plan_layout(
+    page: Page, live_app_url: str, cv_fixture_path: Path
+) -> None:
+    _finish(page, live_app_url, cv_fixture_path)
+    score = page.locator(".gander-figure").first
+    label = page.get_by_role("heading", name="Score", exact=True)
+    skills = _row(page, "Skills").locator("summary")
+    section = page.get_by_role("heading", name="How the score adds up")
+    get_font_size = "el => parseFloat(getComputedStyle(el).fontSize)"
+    assert score.evaluate(get_font_size) >= 32
+    assert (
+        score.evaluate(get_font_size)
+        > section.evaluate(get_font_size)
+        > skills.evaluate(get_font_size)
+    )
+    for heading in (label, skills):
+        assert heading.evaluate("el => parseFloat(getComputedStyle(el).marginTop)") <= 1
+
+    plan = page.locator(".gander-plan details").first
+    title = plan.locator("summary")
+    expect(title).to_contain_text("Obtain cloud")
+    assert title.evaluate("el => getComputedStyle(el).listStyleType") == "none"
+    mechanism = plan.get_by_text("Complete the official", exact=False)
+    expect(mechanism).to_be_hidden()
+    title.press("Enter")
+    expect(mechanism).to_be_visible()
+    assert title.evaluate("el => getComputedStyle(el).display") == "flex"
+    assert mechanism.evaluate("el => getComputedStyle(el).display") == "block"
+    title_box, mechanism_box = title.bounding_box(), mechanism.bounding_box()
+    assert title_box is not None and mechanism_box is not None
+    assert mechanism_box["y"] >= title_box["y"] + title_box["height"] - 1
+
+
+def test_score_and_salary_rows_stay_open_and_focused_as_results_arrive(
+    page: Page, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allow_salary = Event()
+    allow_confidence = Event()
+    confidence = fake_confidence()
+
+    async def salary_when_released(*args):
+        await _wait(allow_salary)
+        return fake_salary()
+
+    async def confidence_when_released(*args, **kwargs):
+        await _wait(allow_confidence)
+        return confidence
+
+    monkeypatch.setattr(pipeline, "estimate_salary", salary_when_released)
+    monkeypatch.setattr(pipeline, "judge", confidence_when_released)
+    try:
+        _upload(page, live_app_url, cv_fixture_path)
+        _button(page, "Analyze CV").click()
+        expect(page.get_by_text("Searching for salaries. Usually", exact=False)).to_be_visible()
+        expect(_row(page, "Limits and run details")).to_have_count(0)
+        details = _row(page, "Skills")
+        expect(details).to_have_count(1)
+        assert details.get_attribute("open") is None
+        quote = details.locator("blockquote")
+        expect(quote).to_contain_text(_LONG_EVIDENCE_QUOTE)
+        expect(quote.locator("cite")).to_have_text("— Work Experience")
+        assert not quote.evaluate("el => el.checkVisibility()")
+        toggle = details.locator("summary")
+        expect(toggle).to_contain_text("Skills")
+        assert toggle.evaluate("el => getComputedStyle(el).display") == "flex"
+        assert quote.evaluate("el => parseFloat(getComputedStyle(el).borderLeftWidth)") == 0
+        assert quote.evaluate("el => getComputedStyle(el).fontStyle") == "italic"
+        short = _row(page, "Experience").locator("blockquote")
+        expect(short).to_have_text("“5 years of experience” — Work Experience")
+        expect(short).to_be_hidden()
+
+        toggle.press("Enter")
+        expect(details).to_have_attribute("open", "")
+        assert quote.evaluate(
+            "el => el.checkVisibility() && el.scrollHeight <= el.clientHeight + 1"
+        )
+        expect(toggle).to_be_focused()
+        allow_salary.set()
+        expect(page.get_by_role("heading", name="Where the salary comes from")).to_be_visible()
+        expect(details).to_have_attribute("open", "")
+        expect(toggle).to_be_focused()
+        estimated = _row(page, "How it was estimated")
+        estimated_toggle = estimated.locator("summary")
+        estimated_toggle.press("Enter")
+        expect(estimated.get_by_text("Checking how reliable this range is…")).to_be_visible()
+        allow_confidence.set()
+        expect(estimated.get_by_text(confidence.rationale, exact=False)).to_be_visible()
+        expect(estimated).to_have_attribute("open", "")
+        expect(estimated_toggle).to_be_focused()
+        expect(_button(page, "Download report")).to_be_visible(timeout=_STREAM_TIMEOUT)
+        expect(details).to_have_attribute("open", "")
+        expect(estimated_toggle).to_be_focused()
+    finally:
+        allow_salary.set()
+        allow_confidence.set()
+
+
+def test_salary_can_arrive_before_score(
+    page: Page, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allow_score = Event()
+
+    async def score_when_released(*args):
+        await _wait(allow_score)
+        return fake_score()
+
+    monkeypatch.setattr(pipeline, "score_profile", score_when_released)
+    try:
+        _upload(page, live_app_url, cv_fixture_path)
+        _button(page, "Analyze CV").press("Enter")
+        expect(page.get_by_text("85,000–130,000 CZK", exact=True)).to_be_visible()
+        expect(page.get_by_text("Scoring…", exact=True)).to_be_visible()
+        expect(page.get_by_role("heading", name="How the score adds up")).to_have_count(0)
+        expect(page.get_by_text("Scoring the CV. Usually", exact=False)).to_be_visible()
+        live = page.locator("#gander-app [aria-live=polite]")
+        expect(live).to_have_count(1)
+        expect(live).to_have_text("Scoring the CV")
+        expect(_button(page, "Cancel")).to_be_focused()
+        allow_score.set()
+        expect(page.get_by_role("heading", name="How the score adds up")).to_be_visible()
+        expect(live).to_have_text("Report ready", timeout=_STREAM_TIMEOUT)
+        expect(page.get_by_role("region", name="CV summary")).to_be_focused()
+    finally:
+        allow_score.set()
+
+
+@pytest.mark.parametrize("message", [_BAD_FILE, _SCANNED_FILE])
+def test_bad_file_clears_upload(
+    page: Page,
+    live_app_url: str,
+    cv_fixture_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+) -> None:
+    async def unreadable(*args):
+        return StageFailure(stage="ingest", user_message=message)
+
+    original = pipeline.extract_text
+    monkeypatch.setattr(
+        pipeline, "extract_text", ingest.extract_text if message == _BAD_FILE else unreadable
+    )
+    _upload(
+        page, live_app_url, {"name": "bad.pdf", "mimeType": "application/pdf", "buffer": b"bad"}
+    )
+    _button(page, "Analyze CV").click()
+    expect(page.get_by_role("alert").filter(has_text=message)).to_have_text(message)
+    expect(page.locator("input[type=file]")).to_be_attached()
+    expect(page.locator(".gander-tracker")).to_have_count(0)
+    expect(_button(page, "Analyze CV")).to_be_hidden()
+    expect(_button(page, "Download report")).to_be_hidden()
+
+    monkeypatch.setattr(pipeline, "extract_text", original)
     page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
+    expect(_button(page, "Analyze CV")).to_be_visible()
+    expect(page.get_by_text(message, exact=True)).to_have_count(0)
 
-    expect(analyze_btn).to_be_enabled(timeout=5_000)
+
+def test_failed_profile_keeps_file_and_can_rerun(
+    page: Page, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts = 0
+
+    async def fail_once(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return StageFailure(stage="profile", user_message=_MODEL_ERROR)
+        return fake_profile()
+
+    monkeypatch.setattr(pipeline, "extract_profile", fail_once)
+    _upload(page, live_app_url, cv_fixture_path)
+    analyze = _button(page, "Analyze CV")
+    analyze.click()
+    expect(page.get_by_role("alert").filter(has_text=_MODEL_ERROR)).to_have_text(_MODEL_ERROR)
+    expect(page.locator("#gander-file").get_by_label(cv_fixture_path.name)).to_be_visible()
+    expect(page.locator(".gander-tracker")).to_have_count(0)
+    expect(analyze).to_be_visible()
+    expect(_button(page, "Download report")).to_be_hidden()
+    analyze.click()
+    expect(_button(page, "Download report")).to_be_visible(timeout=_STREAM_TIMEOUT)
+    assert attempts == 2
 
 
-def test_happy_path(page: Page, live_app_url: str, cv_fixture_path: Path) -> None:
-    """End-to-end: upload a CV, run analysis, verify all report sections render."""
-    page.goto(live_app_url)
+def test_cancel_keeps_file_message_and_moves_focus(
+    page: Page, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allow_salary = Event()
+    cancelled = Event()
+
+    async def pending_salary(*args):
+        try:
+            await _wait(allow_salary)
+            return fake_salary()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(pipeline, "estimate_salary", pending_salary)
+    try:
+        _upload(page, live_app_url, cv_fixture_path)
+        analyze = _button(page, "Analyze CV")
+        analyze.press("Enter")
+        expect(page.get_by_role("heading", name="How the score adds up")).to_be_visible()
+        cancel = _button(page, "Cancel")
+        expect(cancel).to_be_focused()
+        page.keyboard.press("Enter")
+
+        expect(page.locator("#gander-notice")).to_have_text(_CANCELLED)
+        expect(page.locator("#gander-file").get_by_label(cv_fixture_path.name)).to_be_visible()
+        expect(analyze).to_be_focused()
+        expect(page.get_by_role("heading", name="How the score adds up")).to_have_count(0)
+        expect(page.locator(".gander-tracker")).to_have_count(0)
+        expect(_button(page, "Download report")).to_be_hidden()
+        assert cancelled.wait(3), "cancel should reach the still-running salary task"
+        expect(page.locator("#gander-notice")).to_have_text(_CANCELLED)
+    finally:
+        allow_salary.set()
+
+
+def test_analyze_another_cv_clears_report_download_and_file(
+    page: Page, live_app_url: str, cv_fixture_path: Path
+) -> None:
+    _finish(page, live_app_url, cv_fixture_path)
+    _button(page, "Analyze another CV").press("Enter")
+    upload = page.get_by_role("button", name="Click to upload or drop files")
+    expect(upload).to_be_focused()
+    expect(page.get_by_text(cv_fixture_path.stem, exact=True)).to_have_count(0)
+    expect(page.locator("#gander-summary, details.gander-row")).to_have_count(0)
+    expect(_button(page, "Download report")).to_be_hidden()
+    expect(page.locator("#gander-download a[href]")).to_have_count(0)
+    expect(_button(page, "Analyze CV")).to_be_hidden()
 
     page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
-    expect(page.get_by_role("button", name="Analyze CV")).to_be_enabled(timeout=5_000)
-    page.get_by_role("button", name="Analyze CV").click()
+    expect(_button(page, "Analyze CV")).to_be_visible()
+    expect(page.locator("#gander-summary, details.gander-row")).to_have_count(0)
+    expect(_button(page, "Download report")).to_be_hidden()
 
-    # Wait for the score number to appear — signals the full report is rendered.
-    expect(page.locator(".gander-score-num")).to_be_visible(timeout=_STREAM_TIMEOUT)
 
-    # Component cards.
-    expect(page.locator(".gander-component").first).to_be_visible(timeout=_STREAM_TIMEOUT)
+def test_try_again_is_available_only_on_stage_failure(
+    page: Page, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts = 0
 
-    # The FULL multi-sentence evidence quote must appear verbatim — no truncation.
-    # _LONG_EVIDENCE_QUOTE is the exact string from fake_score(); using has_text
-    # with the full value proves the renderer emits the complete quote, not a
-    # truncated version.
-    expect(page.locator(".gander-component-quote", has_text=_LONG_EVIDENCE_QUOTE)).to_be_visible(
+    async def salary_fails_once(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return StageFailure(
+                stage="salary", user_message="Insufficient market data for this profile"
+            )
+        return fake_salary()
+
+    monkeypatch.setattr(pipeline, "estimate_salary", salary_fails_once)
+    _finish(page, live_app_url, cv_fixture_path)
+    expect(
+        page.get_by_text("Insufficient market data for this profile", exact=True)
+    ).to_be_visible()
+    expect(page.get_by_text("Confidence: Low", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Where the salary comes from")).to_have_count(0)
+    expect(page.get_by_role("heading", name="Steps toward a 30% raise")).to_be_visible()
+    _button(page, "Try again").click()
+    expect(page.get_by_text("85,000–130,000 CZK", exact=True)).to_be_visible(
         timeout=_STREAM_TIMEOUT
     )
-
-    # Salary range.
-    expect(page.locator(".gander-salary-range")).to_be_visible(timeout=_STREAM_TIMEOUT)
-
-    # Confidence chip.
-    expect(page.locator(".gander-chip").first).to_be_visible(timeout=_STREAM_TIMEOUT)
-
-    # Growth plan list (growth runs concurrently with confidence; wait with full timeout).
-    expect(page.locator(".gander-plan")).to_be_visible(timeout=_STREAM_TIMEOUT)
-
-    # About disclosure is present and CLOSED (no `open` attribute).
-    about = page.locator("details.gander-about")
-    expect(about).to_be_attached(timeout=_STREAM_TIMEOUT)
-    assert about.get_attribute("open") is None, "About disclosure must be collapsed by default"
-
-    # Download button becomes visible after the run completes.
-    expect(page.get_by_role("button", name="Download report (.md)")).to_be_visible(
-        timeout=_STREAM_TIMEOUT
-    )
+    expect(_button(page, "Download report")).to_be_visible(timeout=_STREAM_TIMEOUT)
+    expect(_button(page, "Try again")).to_be_hidden()
+    assert attempts == 2
 
 
-def test_structure_regression(page: Page, live_app_url: str, cv_fixture_path: Path) -> None:
-    """Report body renders as real DOM nodes, not escaped HTML text, and CSS is applied.
-
-    Guards against a regression where the HTML output was escaped and shown as
-    literal tag text, or where the global stylesheet was not injected so class
-    rules had no effect.
-    """
-    page.goto(live_app_url)
-
-    page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
-    expect(page.get_by_role("button", name="Analyze CV")).to_be_enabled(timeout=5_000)
-    page.get_by_role("button", name="Analyze CV").click()
-
-    expect(page.locator(".gander-score-num")).to_be_visible(timeout=_STREAM_TIMEOUT)
-
-    # The score number and component cards must exist as real DOM elements.
-    assert page.locator(".gander-score-num").count() >= 1, (
-        ".gander-score-num not found as a DOM node — HTML may have been escaped"
-    )
-    assert page.locator(".gander-component").count() >= 1, (
-        ".gander-component not found as a DOM node"
-    )
-
-    # The global STYLE sets `.gander-score-num { font-size: 3rem }`.
-    # 3rem at the browser default of 16px = 48px. Assert >= 32px to give a
-    # generous margin for zoom/density differences while still catching
-    # a "font-size: initial" regression (which would be ~16px).
-    raw_font_size: str = page.eval_on_selector(
-        ".gander-score-num",
-        "el => getComputedStyle(el).fontSize",
-    )
-    # raw_font_size is a string like "48px"
-    assert raw_font_size.endswith("px"), f"Unexpected font-size unit: {raw_font_size!r}"
-    font_size_px = float(raw_font_size.removesuffix("px"))
-    assert font_size_px >= 32, (
-        f".gander-score-num computed font-size is {raw_font_size!r} "
-        f"(expected >= 32px); STYLE may not be applied"
-    )
-
-
-def test_plan_paragraphs_render_as_blocks(
-    page: Page, live_app_url: str, cv_fixture_path: Path
+def test_worker_exception_restores_ready_state(
+    page: Page,
+    live_app_url: str,
+    cv_fixture_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Plan action title and mechanism stack as separate lines, not one inline run.
+    import app
 
-    Regression guard: Gradio's bundled prose CSS ships
-    `.prose li > p, .prose ul > p { display: inline }`. Because the report renders
-    inside that `.prose` container, plan paragraphs placed as direct `li > p`
-    children collapsed to a single inline run ("…inference.Transitioning…"). The
-    fix wraps each <li>'s content in a block <div> so the selector no longer
-    matches. This asserts the *computed* display, which only a browser can prove —
-    unit tests check the markup but not Gradio's cascade.
-    """
-    page.goto(live_app_url)
-    page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
-    expect(page.get_by_role("button", name="Analyze CV")).to_be_enabled(timeout=5_000)
-    page.get_by_role("button", name="Analyze CV").click()
+    release = Event()
 
-    expect(page.locator(".gander-plan")).to_be_visible(timeout=_STREAM_TIMEOUT)
+    async def broken_work(*args) -> AsyncIterator[Report]:
+        await _wait(release)
+        raise RuntimeError("fake unexpected error")
+        yield Report(statuses={})  # pragma: no cover - mark function as a generator
 
-    for selector in (".gander-plan-title", ".gander-plan-mech"):
-        display = page.eval_on_selector(selector, "el => getComputedStyle(el).display")
-        assert display == "block", (
-            f"{selector} computed display is {display!r} (expected 'block'); "
-            "Gradio's `.prose li > p` inline reset may be collapsing plan paragraphs"
-        )
-
-    # Title and mechanism must occupy different vertical positions (not the same line).
-    title_box = page.locator(".gander-plan-title").first.bounding_box()
-    mech_box = page.locator(".gander-plan-mech").first.bounding_box()
-    assert title_box is not None and mech_box is not None
-    assert mech_box["y"] >= title_box["y"] + title_box["height"] - 1.0, (
-        f"plan mechanism does not sit below its title: title={title_box}, mech={mech_box}"
-    )
-
-    # Numbering fix: each step is numbered by a CSS counter pinned to
-    # `.gander-plan-item::before`, NOT the native <ol> marker — which sits in the
-    # list's outside gutter, detaches from the block wrapper, and floats above the
-    # text. Suppressing it requires `.gander-output ol.gander-plan` (0,2,1 — plain
-    # `ol.gander-plan` is only 0,1,1) to match and out-order Gradio's
-    # `.prose ol { list-style: decimal }`. Only a browser proves this cascade.
-    list_style = page.eval_on_selector("ol.gander-plan", "el => getComputedStyle(el).listStyleType")
-    assert list_style == "none", (
-        f"ol.gander-plan computed list-style-type is {list_style!r} (expected 'none'); "
-        "Gradio's `.prose ol` decimal marker may be re-floating the step number"
-    )
-    step_content = page.eval_on_selector(
-        ".gander-plan-item", "el => getComputedStyle(el, '::before').content"
-    )
-    assert step_content not in ("", "none", "normal", None), (
-        f"plan step ::before generated content is {step_content!r} "
-        "(expected the step counter); the numeral may not be rendering"
-    )
+    monkeypatch.setattr(app, "pipeline_run", broken_work)
+    _upload(page, live_app_url, cv_fixture_path)
+    analyze = _button(page, "Analyze CV")
+    try:
+        analyze.press("Enter")
+        expect(_button(page, "Cancel")).to_be_focused()
+    finally:
+        release.set()
+    expect(analyze).to_be_focused(timeout=_STREAM_TIMEOUT)
+    expect(page.locator("#gander-file").get_by_label(cv_fixture_path.name)).to_be_visible()
+    expect(_button(page, "Cancel")).to_be_hidden()
+    expect(_button(page, "Download report")).to_be_hidden()
 
 
-def test_report_typography_uses_design_tokens(
-    page: Page, live_app_url: str, cv_fixture_path: Path
+def test_waiting_run_starts_immediately_and_queue_full_restores_ready(
+    browser: Browser, live_app_url: str, cv_fixture_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The report's type tokens AND heading layout win over Gradio's `.prose`.
+    release = Event()
 
-    The report renders inside Gradio's `.prose` container, whose `.prose h2`,
-    `.prose h3`, and `.prose blockquote` rules out-specify our single-class design
-    tokens. Symptoms this guards against:
-      - the "Overall score" eyebrow (an <h2 class="gander-score-label">) rendered at
-        ~22px instead of the intended 0.8rem (~12.8px) — the most visible break;
-      - section <h2>/<h3> ignored the type scale (22px / 16px vs 20px / 14.4px);
-      - heading *layout* leaked too: `.prose h2`/`.prose h3` forced 16px/8px margins
-        onto the score eyebrow (meant to hug the score) and component-card headings
-        (meant to have no extra space), and the <h2> divider lost its token spacing;
-      - the short-quote <blockquote> picked up prose's 5px border, 8px padding and a
-        `!important` 24px margin, so it looked nothing like the long-quote <span>.
+    async def held_read(*args):
+        await _wait(release)
+        return "raw cv text"
 
-    These are computed-style facts only a browser proves — unit tests see the markup
-    but not Gradio's cascade. Font-size thresholds are derived from the live root
-    font-size so they stay valid if the base rem size changes (tokens are in `rem`).
-    """
-    page.goto(live_app_url)
-    page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
-    expect(page.get_by_role("button", name="Analyze CV")).to_be_enabled(timeout=5_000)
-    page.get_by_role("button", name="Analyze CV").click()
-    expect(page.locator(".gander-score-num")).to_be_visible(timeout=_STREAM_TIMEOUT)
+    monkeypatch.setattr(pipeline, "extract_text", held_read)
+    pages = [browser.new_page() for _ in range(7)]
+    try:
+        for index, page in enumerate(pages):
+            _upload(page, live_app_url, cv_fixture_path)
+            _button(page, "Analyze CV").click()
+            if index < 2:
+                expect(page.get_by_text("Reading the CV. Usually", exact=False)).to_be_visible()
+            elif index < 6:
+                expect(page.locator("#gander-progress").get_by_text(_STARTING)).to_be_visible()
+                expect(_button(page, "Cancel")).to_be_visible()
+            else:
+                expect(
+                    page.get_by_text("This application is currently busy. Please try again.")
+                ).to_be_visible()
+                expect(_button(page, "Analyze CV")).to_be_visible()
+                expect(_button(page, "Cancel")).to_be_hidden()
 
-    # Tokens are defined in rem, so derive expected px from the live root font-size
-    # rather than hardcoding — keeps the guard valid if the base rem size changes.
-    root_px: float = page.evaluate(
-        "() => parseFloat(getComputedStyle(document.documentElement).fontSize)"
-    )
-
-    def font_px(selector: str) -> float:
-        raw: str = page.eval_on_selector(selector, "el => getComputedStyle(el).fontSize")
-        return float(raw.removesuffix("px"))
-
-    # Eyebrow label: token --g-text-xs is 0.8rem. The regression rendered it at ~22px
-    # (prose h2). Allow a little headroom below the next token up (--g-text-sm 0.9rem).
-    label_px = font_px(".gander-score-label")
-    assert label_px <= 0.85 * root_px, (
-        f".gander-score-label is {label_px}px (expected ~{0.8 * root_px:.1f}px, "
-        f"token 0.8rem); Gradio's `.prose h2` font-size may be overriding the token"
-    )
-
-    # Section heading token --g-text-lg is 1.25rem; the prose override pushed it
-    # to ~22px (1.375rem). Assert it stays at/below the token, with px tolerance.
-    h2_px = font_px(".gander-h2")
-    assert h2_px <= 1.25 * root_px + 1.0, (
-        f".gander-h2 is {h2_px}px (expected ~{1.25 * root_px:.1f}px, token 1.25rem); "
-        "prose h2 override"
-    )
-
-    # Heading layout must use the report's tokens, not prose's 16px/8px margins.
-    def box_metrics(selector: str) -> dict[str, float]:
-        return page.eval_on_selector(
-            selector,
-            "el => { const c = getComputedStyle(el); return {"
-            "mt: parseFloat(c.marginTop), mb: parseFloat(c.marginBottom),"
-            "pt: parseFloat(c.paddingTop)}; }",
-        )
-
-    # Score eyebrow: margin 0 (hugs the score). Regression was margin-top 16px.
-    label_m = box_metrics(".gander-score-label")
-    assert label_m["mt"] <= 1.0 and label_m["mb"] <= 1.0, (
-        f".gander-score-label margins are {label_m} (expected ~0); "
-        "Gradio's `.prose h2` margin may be pushing the eyebrow off the score"
-    )
-
-    # Component-card heading: margin 0 (no extra space in the card). Regression 16/8.
-    name_m = box_metrics(".gander-component-name")
-    assert name_m["mt"] <= 1.0 and name_m["mb"] <= 1.0, (
-        f".gander-component-name margins are {name_m} (expected ~0); "
-        "Gradio's `.prose h3` margin may be padding out the card heading"
-    )
-
-    # Section <h2> divider: token spacing margin 2rem top / padding-top 1.25rem.
-    h2_m = box_metrics(".gander-h2")
-    assert abs(h2_m["mt"] - 2.0 * root_px) <= 1.0, (
-        f".gander-h2 margin-top is {h2_m['mt']}px (expected ~{2.0 * root_px:.1f}px, "
-        "token 2rem); prose h2 16px margin may be overriding it"
-    )
-    assert abs(h2_m["pt"] - 1.25 * root_px) <= 1.0, (
-        f".gander-h2 padding-top is {h2_m['pt']}px (expected ~{1.25 * root_px:.1f}px, "
-        "token 1.25rem)"
-    )
-
-    # Short-quote <blockquote> must match the long-quote <span>: 3px border, 0 margin.
-    # `.prose blockquote` sets a 5px border and a `!important` 24px margin.
-    bq = page.locator("blockquote.gander-component-quote").first
-    metrics = bq.evaluate(
-        "el => { const c = getComputedStyle(el); return {"
-        "mt: parseFloat(c.marginTop), border: parseFloat(c.borderLeftWidth)}; }"
-    )
-    assert metrics["mt"] <= 1.0, (
-        f"blockquote quote margin-top is {metrics['mt']}px (expected 0); "
-        "Gradio's `.prose blockquote` `!important` margin may be leaking through"
-    )
-    assert abs(metrics["border"] - 3.0) <= 0.5, (
-        f"blockquote quote border-left is {metrics['border']}px (expected 3px); "
-        "Gradio's `.prose blockquote` 5px border may be overriding the token"
-    )
+        queued = pages[2]
+        _button(queued, "Cancel").press("Enter")
+        expect(queued.locator("#gander-notice")).to_have_text(_CANCELLED)
+        expect(_button(queued, "Analyze CV")).to_be_focused()
+        release.set()
+        expect(_button(pages[3], "Download report")).to_be_visible(timeout=_STREAM_TIMEOUT)
+        expect(queued.locator("#gander-notice")).to_have_text(_CANCELLED)
+    finally:
+        release.set()
+        for page in pages:
+            page.context.close()
 
 
-def test_action_buttons_aligned(page: Page, live_app_url: str, cv_fixture_path: Path) -> None:
-    """Analyze CV and Cancel share the same baseline and height during a run.
-
-    Regression guard for an 8px vertical offset: a global
-    `button.primary { margin-top: 0.5rem }` rule pushed the primary Analyze CV
-    button down while the secondary Cancel button stayed at the row top. Fixed by
-    moving the spacing onto the action row (.gander-actions) and centering it.
-    """
-    page.goto(live_app_url)
-    page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
-    expect(page.get_by_role("button", name="Analyze CV")).to_be_enabled(timeout=5_000)
-    page.get_by_role("button", name="Analyze CV").click()
-
-    # Cancel is visible only while the pipeline streams; read both boxes then.
-    cancel = page.get_by_role("button", name="Cancel")
-    expect(cancel).to_be_visible(timeout=_STREAM_TIMEOUT)
-    analyze_box = page.get_by_role("button", name="Analyze CV").bounding_box()
-    cancel_box = cancel.bounding_box()
-    assert analyze_box is not None and cancel_box is not None
-
-    assert abs(analyze_box["y"] - cancel_box["y"]) <= 1.0, (
-        f"Action buttons vertically misaligned: Analyze y={analyze_box['y']}, "
-        f"Cancel y={cancel_box['y']}"
-    )
-    assert abs(analyze_box["height"] - cancel_box["height"]) <= 1.0, (
-        f"Action buttons differ in height: {analyze_box['height']} vs {cancel_box['height']}"
-    )
-
-
-def test_long_evidence_clamps_and_expands(
-    page: Page, live_app_url: str, cv_fixture_path: Path
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_keyboard_focus_is_visible_for_setup_and_report_controls(
+    page: Page,
+    live_app_url: str,
+    cv_fixture_path: Path,
+    theme: str,
 ) -> None:
-    """A long evidence quote is visually clamped behind a disclosure that reveals
-    the full text on click. The full quote is always in the DOM (no truncation);
-    only the *visual* height is clamped, so cards stay uniform. This is the only
-    place the clamp CSS is actually exercised (unit tests don't run a browser).
-    """
-    page.goto(live_app_url)
+    page.set_viewport_size({"width": 320, "height": 844})
+    page.goto(f"{live_app_url}/?__theme={theme}")
+    assert page.locator("body").evaluate("el => el.classList.contains('dark')") == (theme == "dark")
+    upload = page.get_by_role("button", name="Click to upload or drop files")
+
+    def check(control: Locator) -> None:
+        expect(control).to_be_visible()
+        page.keyboard.press("Tab")
+        control.focus()
+        assert control.evaluate("el => parseFloat(getComputedStyle(el).outlineWidth)") >= 3
+        assert control.evaluate("el => getComputedStyle(el).outlineStyle") == "solid"
+        size = control.bounding_box()
+        assert size is not None and min(size["height"], size["width"]) >= 44
+
+    check(upload)
+    check(page.locator("summary", has_text="Where the CV goes"))
     page.locator("input[type=file]").set_input_files(str(cv_fixture_path))
-    expect(page.get_by_role("button", name="Analyze CV")).to_be_enabled(timeout=5_000)
-    page.get_by_role("button", name="Analyze CV").click()
-
-    # Only the long Skills quote (from _LONG_EVIDENCE_QUOTE) exceeds the clamp
-    # threshold, so exactly one disclosure renders, collapsed by default.
-    details = page.locator("details.gander-evidence")
-    expect(details).to_be_attached(timeout=_STREAM_TIMEOUT)
-    assert details.count() == 1, f"expected one evidence disclosure, got {details.count()}"
-    assert details.get_attribute("open") is None, "evidence disclosure must start collapsed"
-
-    # The full quote text is present in the DOM even while visually clamped.
-    quote = details.locator(".gander-component-quote")
-    expect(quote).to_contain_text(_LONG_EVIDENCE_QUOTE)
-
-    # Collapsed: content overflows its clamped box (rendered height < full height).
-    collapsed = quote.evaluate("el => ({client: el.clientHeight, scroll: el.scrollHeight})")
-    assert collapsed["scroll"] > collapsed["client"] + 4, (
-        f"expected a clamped quote (scrollHeight > clientHeight), got {collapsed}"
-    )
-
-    # Expand via the summary; the box grows to show the full quote with no overflow.
-    details.locator("summary").click()
-    expect(details).to_have_attribute("open", "")
-    expanded = quote.evaluate("el => ({client: el.clientHeight, scroll: el.scrollHeight})")
-    assert expanded["client"] > collapsed["client"], (
-        f"expanded quote should be taller than collapsed: {expanded} vs {collapsed}"
-    )
-    assert expanded["scroll"] <= expanded["client"] + 4, (
-        f"expanded quote should not overflow: {expanded}"
-    )
+    for control in (_button(page, "Clear"), _button(page, "Analyze CV")):
+        check(control)
+    _button(page, "Analyze CV").press("Enter")
+    for control in (
+        _button(page, "Download report"),
+        _button(page, "Analyze another CV"),
+        _row(page, "Skills").locator("summary"),
+        _row(page, "Sources").locator("summary"),
+        _row(page, "Limits and run details").locator("summary"),
+    ):
+        check(control)
+    _row(page, "Sources").locator("summary").press("Enter")
+    check(page.get_by_role("link", name="platy.cz"))
+    assert page.evaluate("document.documentElement.scrollWidth === innerWidth")

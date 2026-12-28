@@ -25,8 +25,13 @@ def test_pdf_ingest_default_and_privacy_copy_are_explicit(
     assert "OpenRouter receives redacted CV text from both PDF and DOCX uploads" in readme
     assert "the detected role and market to web search engines via `ddgs`" in readme
     assert "Queries may also include the detected city." in readme
-    assert "OpenRouter receives redacted CV text for analysis" in app_py
-    assert "unredacted PDF page images for transcription" in app_py
-    assert "the detected role and market to web search engines for salary data" in app_py
+    assert (
+        '"<p>Choosing a file uploads it. PDF pages go to OpenRouter unredacted. "\n'
+        '    "Uploads are deleted within an hour.</p>"\n'
+        '    "<details><summary>Where the CV goes</summary><ul>"'
+    ) in app_py
+    assert "PDF pages go to OpenRouter as unredacted images, to be transcribed." in app_py
+    assert "The CV text is redacted, then goes to OpenRouter for analysis." in app_py
+    assert "Web search engines receive the detected role and market to find salaries." in app_py
     assert "Queries may also include the detected city." in app_py
-    assert "Uploads are deleted within an hour" in app_py
+    assert "Choosing a file uploads it to Gander. Uploads are deleted within an hour." in app_py

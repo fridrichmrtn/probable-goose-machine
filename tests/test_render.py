@@ -6,13 +6,21 @@ are exercised. No I/O, no LLM, no network.
 
 from __future__ import annotations
 
+from importlib.resources import files
 from typing import Literal, cast
 
 import pytest
 from pydantic import ValidationError
 
 from gander.errors import StageFailure
-from gander.report import STYLE, _md, render_html, render_markdown, render_tracker
+from gander.report import (
+    REPORT_SECTIONS,
+    _md,
+    render_closing,
+    render_error,
+    render_markdown,
+    render_tracker,
+)
 from gander.schemas import (
     Anchor,
     Component,
@@ -147,18 +155,24 @@ def _make_report(
     )
 
 
+STYLE = files("gander").joinpath("ui.css").read_text(encoding="utf-8")
+
+
+def _html(report: Report) -> str:
+    return "".join(render(report) for render in (*REPORT_SECTIONS, render_closing))
+
+
 # ---------- render_tracker ----------
 
 
 @pytest.mark.fast
-def test_render_tracker_emits_five_pills_for_done_report() -> None:
+def test_render_tracker_emits_five_segments_for_done_report() -> None:
     out = render_tracker(_make_report())
-    # Five pill spans, each with the "pill " class prefix.
-    assert out.count('<span class="pill ') == 5
+    assert out.count('<span class="gander-segment done"') == 5
 
 
 @pytest.mark.fast
-def test_render_tracker_running_first_pill_shows_ingest_before_text() -> None:
+def test_render_tracker_running_first_segment_says_read_before_text() -> None:
     report = Report(
         profile=None,
         score=None,
@@ -177,12 +191,13 @@ def test_render_tracker_running_first_pill_shows_ingest_before_text() -> None:
 
     out = render_tracker(report)
 
-    assert out.count('<span class="pill ') == 5
-    assert ">Ingest</span>" in out
+    segments = out.split('<span class="gander-segment ')
+    assert len(segments) == 6
+    assert segments[1].startswith('running" role="img" aria-label="Read: running"')
 
 
 @pytest.mark.fast
-def test_render_tracker_running_first_pill_shows_profile_after_text() -> None:
+def test_render_tracker_running_first_segment_says_read_after_text() -> None:
     report = Report(
         profile=None,
         score=None,
@@ -201,13 +216,14 @@ def test_render_tracker_running_first_pill_shows_profile_after_text() -> None:
 
     out = render_tracker(report)
 
-    assert out.count('<span class="pill ') == 5
-    assert ">Profile</span>" in out
+    segments = out.split('<span class="gander-segment ')
+    assert len(segments) == 6
+    assert segments[1].startswith('running" role="img" aria-label="Read: running"')
 
 
 @pytest.mark.fast
 @pytest.mark.parametrize("status", ["pending", "running", "done", "failed", "skipped"])
-def test_render_tracker_pill_class_matches_status(status: StageStatus) -> None:
+def test_render_tracker_segment_class_matches_status(status: StageStatus) -> None:
     # Use score's status slot so we don't have to also coerce the data block
     # type for non-"failed" statuses; for "failed" the data must also be a
     # StageFailure to surface the tooltip.
@@ -219,33 +235,33 @@ def test_render_tracker_pill_class_matches_status(status: StageStatus) -> None:
     else:
         report = _make_report(statuses=_statuses(score=status))
     out = render_tracker(report)
-    # Score is the second pill, label "Score".
-    assert f'<span class="pill {status}"' in out
-    assert ">Score</span>" in out
+    score = out.split('<span class="gander-segment ')[2]
+    assert score.startswith(f'{status}" role="img" aria-label="Score: {status}"')
 
 
 @pytest.mark.fast
 def test_render_tracker_does_not_emit_style_block() -> None:
-    # render_tracker returns only a <div class="tracker" ...> fragment; all CSS
-    # lives in the module-level STYLE constant injected once by app.py.
+    # render_tracker returns only the bar's markup. All CSS
+    # comes from the launch stylesheet.
     out = render_tracker(_make_report())
     assert "<style>" not in out
 
 
 @pytest.mark.fast
 def test_style_constant_includes_prefers_reduced_motion_query() -> None:
-    # CSS for reduced-motion is in the global STYLE constant, not in tracker output.
+    # Reduced-motion styles come from the launch stylesheet.
     assert "prefers-reduced-motion" in STYLE
 
 
 @pytest.mark.fast
-def test_render_tracker_failed_pill_surfaces_user_message_in_tooltip() -> None:
+def test_render_tracker_failed_segment_surfaces_user_message_in_tooltip() -> None:
     failure = StageFailure(stage="salary", user_message="Insufficient market data")
     report = _make_report(salary=failure, statuses=_statuses(salary="failed"))
     out = render_tracker(report)
-    assert 'title="Insufficient market data"' in out
-    # Failed pill carries the failed class.
-    assert '<span class="pill failed"' in out
+    assert (
+        '<span class="gander-segment failed" role="img" '
+        'aria-label="Salary: failed" title="Insufficient market data">' in out
+    )
 
 
 @pytest.mark.fast
@@ -266,146 +282,34 @@ def test_render_tracker_escapes_user_message_in_tooltip() -> None:
 
 
 @pytest.mark.fast
-def test_render_tracker_pill_row_is_not_a_live_region() -> None:
-    # The pill row must NOT be the live region — that re-announced all six pills
-    # on every yield. It is now a labelled group.
+def test_render_tracker_bar_is_not_a_live_region() -> None:
+    # Keep the stage labels out of the live announcement on every yield.
     out = render_tracker(_make_report())
-    tracker_div = out.split('<div class="tracker"', 1)[1].split("</div>", 1)[0]
+    tracker_div = out.split('<div class="gander-tracker"', 1)[1].split("</div>", 1)[0]
     assert "aria-live" not in tracker_div
     assert 'role="group"' in tracker_div
     assert 'aria-label="Pipeline progress"' in tracker_div
 
 
 @pytest.mark.fast
-def test_render_tracker_has_exactly_one_polite_live_region() -> None:
-    out = render_tracker(_make_report())
-    # Exactly one aria-live in the whole fragment, and it's the sr-only region.
-    assert out.count('aria-live="polite"') == 1
-    # The class is USED in the tracker markup. The CSS rule itself now lives in
-    # the global STYLE block (injected once by app.py), not in render_tracker's
-    # output — see test_style_defines_sr_only_clip_rule for that half.
-    assert 'class="gander-sr-only" role="status" aria-live="polite"' in out
+def test_tracker_leaves_announcements_to_the_app_live_region() -> None:
+    assert "aria-live=" not in render_tracker(_make_report())
 
 
 @pytest.mark.fast
 def test_style_defines_sr_only_clip_rule() -> None:
-    # Centralized CSS: the visually-hidden clip pattern that hides the live
-    # region from sighted users must be defined in the global STYLE block.
     assert ".gander-sr-only {" in STYLE
+    assert "clip: rect(0, 0, 0, 0);" in STYLE
 
 
 @pytest.mark.fast
-def test_style_plan_numbers_steps_with_counter_not_native_marker() -> None:
-    # The plan numerals come from a CSS counter pinned to `.gander-plan-item`,
-    # NOT the native <ol> marker (which detaches from the block wrapper and
-    # floats above the text). Guard the whole mechanism so a refactor can't
-    # silently reintroduce the floating-digit bug.
-    assert "counter-reset: gander-step" in STYLE
-    assert "counter-increment: gander-step" in STYLE
-    assert 'content: counter(gander-step) "."' in STYLE
-    # The native marker is suppressed via the (0,2,1) `.gander-output ol.gander-plan`
-    # selector (plain `ol.gander-plan` is only 0,1,1) so it matches and out-orders
-    # Gradio's `.prose ol { list-style: decimal }`.
-    assert ".gander-output ol.gander-plan { list-style: none;" in STYLE
-    # The fragile native-marker rule must be gone (the comment that quotes
-    # Gradio's `.prose ol { list-style: decimal }` is fine; the *rule* is not).
-    assert ".gander-plan { list-style: decimal" not in STYLE
-
-
-@pytest.mark.fast
-def test_render_html_plan_list_carries_explicit_list_role() -> None:
-    # WebKit drops list semantics from an <ol>/<ul> when `list-style: none` is
-    # computed and no list role is present, so Safari+VoiceOver users would not
-    # hear "list, N items". role="list" re-asserts the semantics; it is the
-    # standard remediation and sufficient on its own (the <li>s keep
-    # display:list-item, so no per-item role is needed). Guard it co-present with
-    # the class that triggers the marker-suppressing CSS.
-    out = render_html(_make_report())
-    assert '<ol class="gander-plan" role="list">' in out
-
-
-@pytest.mark.fast
-def test_style_tints_confidence_chip_by_tier() -> None:
-    # Each confidence tier tints the chip's leading edge (mirrors the `.pill`
-    # border-left convention) so the rating reads at a glance.
-    assert ".gander-chip.is-high { border-left: 3px solid var(--g-ok); }" in STYLE
-    assert ".gander-chip.is-medium { border-left: 3px solid var(--g-warn); }" in STYLE
-    assert ".gander-chip.is-low { border-left: 3px solid var(--g-err); }" in STYLE
-
-
-@pytest.mark.fast
-def test_render_tracker_announces_running_stage() -> None:
-    report = _make_report(
-        statuses=_statuses(
-            score="running", salary="pending", confidence="pending", growth="pending"
-        )
+def test_render_html_plan_has_labeled_native_disclosures() -> None:
+    out = _html(_make_report())
+    assert (
+        '<section class="gander-plan"><h2>Steps toward a 30% raise</h2>'
+        '<details class="gander-row"><summary><span>learn rust</span>'
+        '<span class="gander-value">6 months</span></summary><div><p>' in out
     )
-    out = render_tracker(report)
-    assert ">Score: in progress</p>" in out
-
-
-@pytest.mark.fast
-def test_render_tracker_running_takes_precedence_over_failed() -> None:
-    # A later running stage should still announce progress, not an earlier failure.
-    failure = StageFailure(stage="score", user_message="scoring unavailable")
-    report = _make_report(
-        score=failure,
-        statuses=_statuses(score="failed", salary="running", confidence="pending"),
-    )
-    out = render_tracker(report)
-    assert ">Salary: in progress</p>" in out
-
-
-@pytest.mark.fast
-def test_render_tracker_announces_failure_when_nothing_running() -> None:
-    failure = StageFailure(stage="salary", user_message="Insufficient market data")
-    report = _make_report(salary=failure, statuses=_statuses(salary="failed"))
-    out = render_tracker(report)
-    assert ">Salary: failed</p>" in out
-
-
-@pytest.mark.fast
-def test_render_tracker_announces_completion_when_all_terminal() -> None:
-    out = render_tracker(_make_report())
-    assert ">Analysis complete</p>" in out
-
-
-@pytest.mark.fast
-def test_render_tracker_announces_waiting_not_complete_when_all_pending() -> None:
-    # The pipeline's initial yield sets every stage pending. A polite live region
-    # must not announce "Analysis complete" before anything has run — it says the
-    # first waiting stage instead.
-    report = _make_report(
-        statuses=_statuses(
-            profile="pending",
-            score="pending",
-            salary="pending",
-            confidence="pending",
-            growth="pending",
-        )
-    )
-    out = render_tracker(report)
-    assert ">Profile: waiting</p>" in out
-    assert "Analysis complete" not in out
-
-
-@pytest.mark.fast
-def test_render_tracker_announces_next_waiting_stage_in_gap() -> None:
-    # After profile finishes but before score/salary start (a real intermediate
-    # yield) nothing is running and nothing failed — announce the next waiting
-    # stage, not completion.
-    report = _make_report(
-        statuses=_statuses(
-            profile="done",
-            score="pending",
-            salary="pending",
-            confidence="pending",
-            growth="pending",
-        )
-    )
-    out = render_tracker(report)
-    assert ">Score: waiting</p>" in out
-    assert "Analysis complete" not in out
 
 
 # ---------- render_html — populated ----------
@@ -413,56 +317,35 @@ def test_render_tracker_announces_next_waiting_stage_in_gap() -> None:
 
 @pytest.mark.fast
 def test_render_html_populated_contains_expected_content() -> None:
-    out = render_html(_make_report())
-    # Salary block.
-    assert "CZK" in out
-    assert "80,000" in out and "120,000" in out
-    # Score total (80*0.35 + 60*0.30 + 40*0.20 + 100*0.15 = 69).
-    assert "69" in out
-    # All four component display names render in the grid.
-    for label in ("Skills", "Experience", "Education", "Soft"):
-        assert label in out
-    # Source links use the domain as the visible label.
-    assert 'class="gander-source-domain" href="https://platy.cz/path"' in out
+    out = _html(_make_report())
+    assert "80,000–120,000" in out
+    assert "80,000–120,000 <small>CZK</small>" in out
+    assert '<p class="gander-meta">per month · High confidence</p>' in out
+    assert "69 out of 100" in out
+    assert (
+        'href="https://platy.cz/path" target="_blank" rel="noopener noreferrer">platy.cz</a>' in out
+    )
     assert ">https://platy.cz" not in out
     assert "[platy.cz]:" not in out
-    # Components render as always-visible tiles in a grid.
-    assert '<div class="gander-components-grid" role="list">' in out
-    assert out.count('class="gander-component"') == 4
-    assert 'role="listitem"' in out
-    # Component names are headings (keyboard/SR navigable) carrying the CSS class.
-    assert '<h3 id="gander-score-skills" class="gander-component-name">Skills</h3>' in out
-    # Evidence quotes in blockquote elements (full, no truncation).
-    assert '<blockquote class="gander-component-quote">' in out
-    # Plan / growth list renders as structured HTML with horizon chips. The <ol>
-    # carries role="list" so Safari/VoiceOver keep list semantics under list-style:none.
-    assert '<ol class="gander-plan" role="list">' in out
-    assert '<p class="gander-plan-title">learn rust</p>' in out
-    assert '<span class="gander-chip" aria-label="Time horizon: 6 months">6 months</span>' in out
-    # The action title precedes its time-horizon chip in the <li> so the step
-    # counter numbers the action, not the chip (UX fix: list number aligns to the title).
-    assert out.index('<p class="gander-plan-title">learn rust</p>') < out.index(
-        '<span class="gander-chip" aria-label="Time horizon: 6 months">6 months</span>'
-    )
+    score = out.split("<h2>How the score adds up</h2>", 1)[1].split("</section>", 1)[0]
+    assert score.count('<details class="gander-row">') == 4
+    for label in ("Skills", "Experience", "Education", "Soft skills"):
+        assert f"<summary><span>{label}</span>" in score
+    assert "<blockquote>“" in score
+    assert out.index("<summary><span>learn rust</span>") < out.index("6 months</span>")
     assert "**learn rust**" not in out
-    # Confidence badge is visually separated from the rationale.
-    assert '<span class="gander-chip is-high" aria-label="Confidence: High">High</span>' in out
+    assert "<strong>High confidence.</strong>" in out
 
 
 @pytest.mark.fast
-def test_render_html_long_quote_clamps_with_accessible_disclosure() -> None:
-    """A long evidence quote is wrapped in a <details> disclosure (full text in the
-    DOM); a short quote stays a plain blockquote. Keeps verbose anchors from
-    ballooning their card while leaving the quote screen-reader-readable."""
+def test_render_html_score_disclosures_keep_full_evidence_quotes() -> None:
+    """Keep long and short evidence quotes in their own closed component rows."""
     long_quote = (
         "Led end-to-end delivery of a real-time fraud detection pipeline processing "
         "over fifty million events per day, reducing the false-positive rate by 34% "
         "through careful feature engineering on transaction velocity and merchant "
         "category embeddings across several quarters of iteration."
     )
-    # Guard: the fixture must actually exceed the clamp threshold, else this test
-    # silently stops exercising the disclosure path.
-    assert len(long_quote) > 220
     score = Score(
         components=[
             Component(
@@ -479,14 +362,17 @@ def test_render_html_long_quote_clamps_with_accessible_disclosure() -> None:
             ),
         ]
     )
-    out = render_html(_make_report(score=score))
+    out = _html(_make_report(score=score))
 
-    # Long quote: exactly one accessible disclosure; full text intact in the DOM.
-    assert out.count('<details class="gander-evidence">') == 1
-    assert '<summary class="gander-evidence-summary">' in out
-    assert long_quote in out
-    # Short quote: plain blockquote, no disclosure wrapper.
-    assert '<blockquote class="gander-component-quote">"short quote"' in out
+    for label, quote, section in (
+        ("Experience", long_quote, "Work Experience"),
+        ("Skills", "short quote", "Skills"),
+    ):
+        row = out.split(f'<details class="gander-row"><summary><span>{label}</span>', 1)[1]
+        assert (
+            f"<blockquote>“{quote}” <cite>— {section}</cite></blockquote>"
+            in row.split("</details>", 1)[0]
+        )
 
 
 @pytest.mark.fast
@@ -496,16 +382,17 @@ def test_render_html_with_salary_failure_keeps_score_block() -> None:
         user_message="Insufficient market data for this profile",
     )
     report = _make_report(salary=failure, statuses=_statuses(salary="failed"))
-    out = render_html(report)
+    out = _html(report)
     # Score block still present as the lede.
-    assert 'class="gander-score-num"' in out
-    assert 'class="gander-component"' in out
+    assert 'class="gander-figure"' in out
+    assert "<h2>How the score adds up</h2>" in out
     # Salary section is a callout, not a price.
     assert "Insufficient market data for this profile" in out
     assert "CZK" not in out
-    # Confidence + plan still render.
-    assert '<span class="gander-chip is-high" aria-label="Confidence: High">High</span>' in out
-    assert '<p class="gander-plan-title">learn rust</p>' in out
+    assert "Confidence: Low" in out
+    assert "Where the salary comes from" not in out
+    assert "High confidence" not in out
+    assert "<summary><span>learn rust</span>" in out
 
 
 @pytest.mark.fast
@@ -532,22 +419,14 @@ def test_render_html_with_profile_failure_short_circuits() -> None:
             "growth": "skipped",
         },
     )
-    out = render_html(report)
-    assert "Unable to read this file" in out
-    # No downstream content.
-    assert "CZK" not in out
-    assert "Skills" not in out
-    assert "Plan" not in out
-    # Score section uses gander-score-num, not a markdown heading.
-    assert 'class="gander-score-num"' not in out
-    # The honest-AI banner must not render for a single failure callout.
-    assert "About this report" not in out
+    assert _html(report) == ""
+    assert "Unable to read this file" in render_error(failure.user_message)
 
 
 @pytest.mark.fast
 def test_render_html_includes_about_banner_on_success_path() -> None:
-    out = render_html(_make_report())
-    assert "About this report" in out
+    out = _html(_make_report())
+    assert "<summary><span>Limits and run details</span></summary>" in out
     # Grounded framing, not invented claims.
     assert "candidate hypotheses to validate" in out
     assert "not validated for fairness across protected groups" in out
@@ -556,41 +435,37 @@ def test_render_html_includes_about_banner_on_success_path() -> None:
 
 @pytest.mark.fast
 def test_render_html_score_headline_is_outside_about_banner_details() -> None:
-    # Score is the lede — it appears BEFORE <details class="gander-about">.
-    # Using .index() ordering to assert structural position.
-    out = render_html(_make_report())
-    score_idx = out.index("gander-score-num")
-    about_idx = out.index('<details class="gander-about">')
+    out = _html(_make_report())
+    score_idx = out.index("gander-figure")
+    about_idx = out.index('<details class="gander-row"><summary><span>Limits and run details')
     assert score_idx < about_idx, "score headline must appear before the about banner"
 
 
 @pytest.mark.fast
 def test_render_html_score_headline_not_nested_inside_about_details() -> None:
-    # The score headline must not be inside the <details class="gander-about"> element.
-    out = render_html(_make_report())
-    about_start = out.index('<details class="gander-about">')
+    out = _html(_make_report())
+    about_start = out.index('<details class="gander-row"><summary><span>Limits and run details')
     about_end = out.index("</details>", about_start)
     about_block = out[about_start:about_end]
-    assert "gander-score-num" not in about_block
+    assert "gander-figure" not in about_block
 
 
 @pytest.mark.fast
-def test_render_html_shows_seniority_band_in_tier_chip() -> None:
+def test_render_html_shows_seniority_band_as_level() -> None:
     report = _make_report(profile=_profile_with_band("senior"))
-    out = render_html(report)
-    assert '<span class="gander-tier-chip" aria-hidden="true">senior</span>' in out
-    # The tier is also carried in the screen-reader value phrase.
-    assert "out of 100, senior tier" in out
+    out = _html(report)
+    assert '<p class="gander-meta">Senior level</p>' in out
+    assert "69 out of 100" in out
 
 
 @pytest.mark.fast
-def test_render_html_score_omits_tier_chip_when_band_absent() -> None:
+def test_render_html_score_omits_level_when_band_absent() -> None:
     # _profile() leaves seniority_band None; no chip should render.
     out = _make_report()
-    html_out = render_html(out)
-    assert 'class="gander-tier-chip"' not in html_out
+    html_out = _html(out)
+    assert " level</p>" not in html_out
     # Screen-reader value phrase renders the figure without a tier suffix.
-    assert '<span class="gander-visually-hidden">' in html_out
+    assert '<span class="gander-sr-only">' in html_out
     assert "out of 100, " not in html_out
 
 
@@ -599,9 +474,8 @@ def test_render_html_band_with_newline_collapses_whitespace() -> None:
     # D3: a band value carrying a newline must be collapsed; no second <h2>
     # may be injected into the HTML output.
     report = _make_report(profile=_profile_with_band("senior\n## Injected"))
-    out = render_html(report)
-    # Whitespace collapsed to a single space inside the chip.
-    assert '<span class="gander-tier-chip" aria-hidden="true">senior ## Injected</span>' in out
+    out = _html(report)
+    assert '<p class="gander-meta">Senior ## injected level</p>' in out
     # No injected h2 element.
     assert "<h2>Injected" not in out
     assert "<h2> Injected" not in out
@@ -614,18 +488,17 @@ def test_render_html_salary_caption_shows_canonical_role_and_location() -> None:
     profile = _profile().model_copy(
         update={"canonical_role": "Software Engineer", "detected_location": "Prague"}
     )
-    out = render_html(_make_report(profile=profile))
-    assert '<p class="gander-salary-context">Software Engineer · Prague</p>' in out
-    # The caption sits above the range line.
-    assert out.index("gander-salary-context") < out.index("gander-salary-range")
+    out = _html(_make_report(profile=profile))
+    context = '<h2>Software Engineer</h2><p class="gander-meta">Prague</p>'
+    assert out.index(context) < out.index("80,000–120,000")
 
 
 @pytest.mark.fast
 def test_render_html_salary_caption_falls_back_to_detected_role() -> None:
     # _profile() leaves canonical_role None; the caption uses detected_role.
     profile = _profile().model_copy(update={"detected_location": "Brno"})
-    out = render_html(_make_report(profile=profile))
-    assert '<p class="gander-salary-context">engineer · Brno</p>' in out
+    out = _html(_make_report(profile=profile))
+    assert '<h2>engineer</h2><p class="gander-meta">Brno</p>' in out
 
 
 @pytest.mark.fast
@@ -633,8 +506,8 @@ def test_render_html_salary_caption_falls_back_when_canonical_role_blank() -> No
     # A whitespace-only canonical_role is not a usable role: it must fall back to
     # detected_role, not suppress the caption (it is falsy after strip()).
     profile = _profile().model_copy(update={"canonical_role": "   ", "detected_location": "Brno"})
-    out = render_html(_make_report(profile=profile))
-    assert '<p class="gander-salary-context">engineer · Brno</p>' in out
+    out = _html(_make_report(profile=profile))
+    assert '<h2>engineer</h2><p class="gander-meta">Brno</p>' in out
 
 
 @pytest.mark.fast
@@ -642,17 +515,19 @@ def test_render_html_salary_caption_omits_location_when_absent() -> None:
     # _profile() has detected_location None — caption shows role only, no
     # trailing separator.
     profile = _profile().model_copy(update={"canonical_role": "Data Analyst"})
-    out = render_html(_make_report(profile=profile))
-    assert '<p class="gander-salary-context">Data Analyst</p>' in out
-    assert "Data Analyst ·" not in out
+    out = _html(_make_report(profile=profile))
+    assert '<h2>Data Analyst</h2><div class="gander-figures">' in out
 
 
 @pytest.mark.fast
 def test_render_html_salary_caption_omitted_when_role_empty() -> None:
     # No role at all (canonical None, detected blank) ⇒ no caption element.
-    profile = _profile().model_copy(update={"detected_role": "", "canonical_role": None})
-    out = render_html(_make_report(profile=profile))
-    assert "gander-salary-context" not in out
+    profile = _profile().model_copy(
+        update={"detected_role": "", "canonical_role": None, "detected_location": "Brno"}
+    )
+    out = _html(_make_report(profile=profile))
+    assert 'tabindex="-1"><div class="gander-figures">' in out
+    assert "Brno" not in out
 
 
 @pytest.mark.fast
@@ -662,7 +537,7 @@ def test_render_html_salary_caption_escapes_injection_in_role() -> None:
     profile = _profile().model_copy(
         update={"canonical_role": "<script>alert(1)</script>", "detected_location": None}
     )
-    out = render_html(_make_report(profile=profile))
+    out = _html(_make_report(profile=profile))
     assert "<script>" not in out
     assert "&lt;script&gt;" in out
 
@@ -684,7 +559,7 @@ def test_render_html_escapes_html_in_user_content() -> None:
         ]
     )
     report = _make_report(score=bad_score)
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert 'alert("xss")' not in out
     assert "&lt;script&gt;" in out
@@ -706,7 +581,7 @@ def test_render_html_escapes_html_in_source_snippet() -> None:
         reasoning="ok",
     )
     report = _make_report(salary=salary)
-    out = render_html(report)
+    out = _html(report)
     # The brackets being escaped is sufficient: without `<` the markup cannot
     # execute even though the literal text "onerror=" survives inside the
     # escaped string.
@@ -759,36 +634,34 @@ def test_render_html_renders_failure_copy_for_each_stage(
     else:
         report = _make_report(growth=failure, statuses=_statuses(growth="failed"))
 
-    out = render_html(report)
+    out = render_error(failure.user_message) if stage == "profile" else _html(report)
 
     assert message in out
     assert "Traceback" not in out
 
 
 @pytest.mark.fast
-def test_render_html_partial_score_shows_dropped_footer() -> None:
-    # T25: partial Score renders only surviving components in the grid and a
-    # one-line italic footer naming the dropped categories.
+def test_render_html_partial_score_shows_dropped_in_summary_and_row() -> None:
     partial_score = Score(
         components=[
-            _component("experience", 80),
-            _component("education", 60),
             _component("soft_signals", 40),
+            _component("experience", 80),
+            _component("skills", 60),
         ],
-        dropped=["skills"],
+        dropped=["education"],
     )
-    report = _make_report(score=partial_score)
-    out = render_html(report)
+    out = _html(_make_report(score=partial_score))
 
-    # Total: 80*0.30 + 60*0.20 + 40*0.15 = 24 + 12 + 6 = 42.
-    assert "42" in out
-    # Surviving component labels render as tiles; dropped one absent.
-    for label in ("Experience", "Education", "Soft"):
-        assert label in out
-    assert 'id="gander-score-skills"' not in out
-    # Dropped-components footer note.
-    assert "1 component(s) dropped (Skills)" in out
-    assert "no anchor verified against CV text" in out
+    # Unchanged weighted total: 60*0.35 + 80*0.30 + 40*0.15 = 51.
+    assert "51 out of 100" in out
+    assert "Education counted as 0" in out
+    education_row = out.split("<summary><span>Education</span>", 1)[1].split("</details>", 1)[0]
+    assert education_row.startswith('<span class="gander-value">0</span></summary>')
+    assert "Counted as 0, because no quote in the CV could be matched to it." in education_row
+    assert '<p class="gander-meta">Counts for 20% of the score.</p>' in education_row
+    labels = ("Skills", "Experience", "Education", "Soft skills")
+    positions = [out.index(f"<summary><span>{label}</span>") for label in labels]
+    assert positions == sorted(positions)
 
 
 @pytest.mark.fast
@@ -798,14 +671,16 @@ def test_render_html_score_failure_keeps_other_sections() -> None:
         user_message="Could not generate this section reliably",
     )
     report = _make_report(score=failure, statuses=_statuses(score="failed"))
-    out = render_html(report)
-    assert '<h2 class="gander-h2">Score</h2>' in out
+    out = _html(report)
+    assert "<h3>Score</h3>" in out
+    assert "out of 100" not in out
+    assert 'class="gander-score"' not in out
     assert "Could not generate this section reliably" in out
     # Salary, confidence, growth still render.
     assert "CZK" in out
     assert "80,000" in out
-    assert '<span class="gander-chip is-high" aria-label="Confidence: High">High</span>' in out
-    assert '<p class="gander-plan-title">learn rust</p>' in out
+    assert "High confidence" in out
+    assert "<summary><span>learn rust</span>" in out
 
 
 @pytest.mark.fast
@@ -815,13 +690,14 @@ def test_render_html_confidence_failure_keeps_other_sections() -> None:
         user_message="Confidence judge unavailable",
     )
     report = _make_report(confidence=failure, statuses=_statuses(confidence="failed"))
-    out = render_html(report)
-    assert '<h2 class="gander-h2">Confidence</h2>' in out
+    out = _html(report)
+    assert "80,000–120,000" in out
+    assert "confidence</p>" not in out
     assert "Confidence judge unavailable" in out
     # Score, salary, growth still render.
-    assert 'class="gander-score-num"' in out
+    assert 'class="gander-figure"' in out
     assert "CZK" in out
-    assert '<p class="gander-plan-title">learn rust</p>' in out
+    assert "<summary><span>learn rust</span>" in out
 
 
 @pytest.mark.fast
@@ -831,13 +707,13 @@ def test_render_html_growth_failure_keeps_other_sections() -> None:
         user_message="Plan generation failed",
     )
     report = _make_report(growth=failure, statuses=_statuses(growth="failed"))
-    out = render_html(report)
-    assert '<h2 class="gander-h2">Plan</h2>' in out
+    out = _html(report)
+    assert "<h2>Steps toward a 30% raise</h2>" in out
     assert "Plan generation failed" in out
     # Score, salary, confidence still render.
-    assert 'class="gander-score-num"' in out
+    assert 'class="gander-figure"' in out
     assert "CZK" in out
-    assert '<span class="gander-chip is-high" aria-label="Confidence: High">High</span>' in out
+    assert "High confidence" in out
 
 
 # ---------- render_html — confidence badge tiers ----------
@@ -848,26 +724,25 @@ _ConfidenceTier = Literal["High", "Medium", "Low"]
 
 @pytest.mark.fast
 @pytest.mark.parametrize("tier", ["High", "Medium", "Low"])
-def test_render_html_confidence_badge_matches_tier(tier: _ConfidenceTier) -> None:
+def test_render_html_confidence_copy_matches_tier(tier: _ConfidenceTier) -> None:
     conf = Confidence(tier=tier, rationale="ok")
     report = _make_report(confidence=conf)
-    out = render_html(report)
-    # Badge text is the bare tier (no glyph) and the chip carries a tier class so
-    # the leading edge can be tinted by rating.
-    assert (
-        f'<span class="gander-chip is-{tier.lower()}" aria-label="Confidence: {tier}">{tier}</span>'
-    ) in out
+    out = _html(report)
+    assert "80,000–120,000 <small>CZK</small>" in out
+    assert f'<p class="gander-meta">per month · {tier} confidence</p>' in out
+    assert f"<strong>{tier} confidence.</strong>" in out
 
 
-# ---------- render_html — footer ----------
+# ---------- render_html — closing ----------
 
 
 @pytest.mark.fast
-def test_render_html_footer_shows_component_weights() -> None:
-    out = render_html(_make_report())
-    # COMPONENT_WEIGHTS in schemas: skills 0.35, experience 0.30, education 0.20, soft_signals 0.15.
-    for pct in ("35%", "30%", "20%", "15%"):
-        assert pct in out
+def test_render_html_score_rows_contain_component_weights() -> None:
+    out = _html(_make_report())
+    for label, pct in (("Skills", 35), ("Experience", 30), ("Education", 20), ("Soft skills", 15)):
+        row = out.split(f"<summary><span>{label}</span>", 1)[1].split("</details>", 1)[0]
+        assert f"Counts for {pct}% of the score." in row
+    assert "Component weights:" not in out
 
 
 @pytest.mark.fast
@@ -885,7 +760,7 @@ def test_render_html_footer_interpolates_cost_and_latency_totals() -> None:
         total_latency_ms=12_345,
         wall_clock_ms=6_789,
     )
-    out = render_html(report)
+    out = _html(report)
     assert "$0.0234" in out
     assert "LLM time (sum)" in out
     assert "12,345 ms" in out
@@ -897,7 +772,7 @@ def test_render_html_footer_interpolates_cost_and_latency_totals() -> None:
 
 
 @pytest.mark.fast
-def test_render_html_footer_surfaces_notices() -> None:
+def test_render_html_places_notices_directly_below_summary() -> None:
     report = Report(
         profile=_profile(),
         score=_score(),
@@ -908,9 +783,13 @@ def test_render_html_footer_surfaces_notices() -> None:
         notices=["Vision skipped: PDF over budget; used text extraction."],
     )
 
-    out = render_html(report)
+    out = _html(report)
 
-    assert "Vision skipped: PDF over budget; used text extraction." in out
+    assert (
+        '<p class="gander-meta">These are estimates to check, not a verdict on the person.</p>'
+        '<p class="gander-meta">Vision skipped: PDF over budget; used text extraction.</p>'
+        "</section>" in out
+    )
 
 
 # ---------- render_html — None = pending (T15 streaming) ----------
@@ -929,7 +808,7 @@ def test_render_html_profile_none_returns_empty_string() -> None:
             "growth": "pending",
         },
     )
-    assert render_html(report) == ""
+    assert _html(report) == ""
 
 
 @pytest.mark.fast
@@ -949,15 +828,13 @@ def test_render_html_skips_none_blocks_but_renders_completed_ones() -> None:
             "growth": "pending",
         },
     )
-    out = render_html(report)
+    out = _html(report)
     # Score section rendered as the lede.
-    assert 'class="gander-score-num"' in out
-    # No salary/confidence/plan sections (None ⇒ skipped).
-    assert '<h2 class="gander-h2">Salary</h2>' not in out
-    assert '<h2 class="gander-h2">Confidence</h2>' not in out
-    assert '<h2 class="gander-h2">Plan</h2>' not in out
-    # Footer still renders (it always does for a populated profile).
-    assert "How is this scored?" in out
+    assert 'class="gander-figure"' in out
+    assert "Searching for salaries…" in out
+    assert "Where the salary comes from" not in out
+    assert "Steps toward a 30% raise" not in out
+    assert "Limits and run details" not in out
 
 
 # ---------- render_html — empty growth ----------
@@ -966,8 +843,8 @@ def test_render_html_skips_none_blocks_but_renders_completed_ones() -> None:
 @pytest.mark.fast
 def test_render_html_empty_growth_renders_no_actions_marker() -> None:
     report = _make_report(growth=[])
-    out = render_html(report)
-    assert '<p class="gander-empty">No actions.</p>' in out
+    out = _html(report)
+    assert '<p class="gander-meta">No actions.</p>' in out
     # Markdown form must not appear in HTML output.
     assert "_(no actions)_" not in out
 
@@ -995,7 +872,7 @@ def test_render_html_handles_czech_diacritics() -> None:
         ]
     )
     report = _make_report(score=score)
-    out = render_html(report)
+    out = _html(report)
     # Diacritics survive html.escape and end up in the rendered body.
     assert "Tomáš Dvořák" in out
     assert "Pracovní zkušenosti" in out
@@ -1012,7 +889,7 @@ def test_render_html_handles_czech_diacritics() -> None:
 def test_render_html_escapes_html_in_confidence_rationale() -> None:
     bad = Confidence(tier="Medium", rationale='<script>alert("c")</script>')
     report = _make_report(confidence=bad)
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert "&lt;script&gt;" in out
 
@@ -1028,7 +905,7 @@ def test_render_html_escapes_html_in_salary_reasoning() -> None:
         reasoning='<script>alert("r")</script>',
     )
     report = _make_report(salary=salary)
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert "&lt;script&gt;" in out
 
@@ -1047,7 +924,7 @@ def test_render_html_escapes_html_in_growth_action_fields() -> None:
         )
     ]
     report = _make_report(growth=growth)
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert "<img" not in out
     assert "&lt;script&gt;" in out
@@ -1065,16 +942,16 @@ def test_render_html_failure_callout_escapes_html() -> None:
         user_message='<script>alert("f")</script>',
     )
     report = _make_report(salary=failure, statuses=_statuses(salary="failed"))
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert "&lt;script&gt;" in out
-    assert 'class="gander-callout"' in out
+    assert 'class="gander-error"' in out
 
 
 @pytest.mark.fast
 def test_render_html_salary_source_links_to_search_result() -> None:
     report = _make_report()
-    out = render_html(report)
+    out = _html(report)
     assert 'href="https://platy.cz/path"' in out
     assert 'target="_blank" rel="noopener noreferrer">platy.cz</a>' in out
     assert "[platy.cz]:" not in out
@@ -1126,7 +1003,7 @@ def test_render_salary_source_url_is_escaped_in_both_formats() -> None:
     source = Source(url="http://example.com/a(b)?x=1&y=2", snippet="pay", domain="example.com")
     report = _make_report(salary=_salary().model_copy(update={"sources": [source]}))
 
-    assert 'href="http://example.com/a(b)?x=1&amp;y=2"' in render_html(report)
+    assert 'href="http://example.com/a(b)?x=1&amp;y=2"' in _html(report)
     assert r"[example.com](http://example.com/a\(b\)?x=1&amp;y=2)" in render_markdown(report)
 
 
@@ -1623,7 +1500,7 @@ def test_render_html_salary_reasoning_does_not_inject_script() -> None:
         reasoning="ok\n<script>alert(1)</script>",
     )
     report = _make_report(salary=salary)
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert "&lt;script&gt;" in out
 
@@ -1632,7 +1509,7 @@ def test_render_html_salary_reasoning_does_not_inject_script() -> None:
 def test_render_html_confidence_rationale_does_not_inject_script() -> None:
     bad = Confidence(tier="Medium", rationale="three sources\n<script>alert(1)</script>")
     report = _make_report(confidence=bad)
-    out = render_html(report)
+    out = _html(report)
     assert "<script>" not in out
     assert "&lt;script&gt;" in out
 
@@ -1665,20 +1542,17 @@ def test_md_collapses_runs_of_whitespace() -> None:
     assert _md("  leading and trailing  ") == "leading and trailing"
 
 
-# ---------- render_tracker — failed-pill fallback tooltip ----------
+# ---------- render_tracker — failed-segment fallback tooltip ----------
 
 
 @pytest.mark.fast
 def test_render_tracker_failed_status_without_stage_failure_block() -> None:
     # Schema doesn't enforce status<->block consistency: status="failed" with
     # a populated Score is legal. The tracker must still surface a diagnostic
-    # tooltip rather than silently render a tooltip-less pill.
+    # tooltip even though the score data has no failure message.
     report = _make_report(statuses=_statuses(score="failed"))
     out = render_tracker(report)
-    assert '<span class="pill failed"' in out
-    # A non-empty title attribute is present on the failed pill.
-    failed_idx = out.find('<span class="pill failed"')
-    failed_pill = out[failed_idx : out.find("</span>", failed_idx)]
-    assert "title=" in failed_pill
-    # Title attribute is non-empty (not `title=""`).
-    assert 'title=""' not in failed_pill
+    assert (
+        '<span class="gander-segment failed" role="img" aria-label="Score: failed" '
+        'title="Stage marked failed but no failure message available.">' in out
+    )

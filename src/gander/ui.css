@@ -1,0 +1,511 @@
+/* The look of Martin's website: grainy field, ink, thin rules, square blocks.
+   The signal colour is only a fill or an underline. Text is always ink. */
+:root {
+  --g-page: #d5d8d4;
+  --g-raised: #e2e4e0;
+  --g-fg: #12132a;
+  --g-fg-muted: #3c3e55;
+  --g-control-line: rgb(18 19 42 / .6);
+  --g-signal: #ff5630;
+  --g-on-signal: #12132a;
+  --g-grain: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 .156 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+  --g-sans: "Instrument Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --g-serif: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+}
+
+body.dark {
+  --g-page: #0e0f1f;
+  --g-raised: #181a2e;
+  --g-fg: #eceef3;
+  --g-fg-muted: #b3b6c8;
+  --g-control-line: rgb(236 238 243 / .55);
+  --g-signal: #ff6b47;
+  --g-on-signal: #0e0f1f;
+  --g-grain: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .156 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+}
+
+.gradio-container {
+  background: var(--g-grain) var(--g-page);
+}
+
+#gander-app {
+  max-width: 42rem;
+  min-width: 0;
+  margin-inline: auto;
+  gap: 28px;
+  padding-block: 0 80px;
+}
+
+#gander-app:has([data-report]) .on-setup,
+#gander-app:not(:has([data-state="ready"])) #gander-analyze,
+#gander-app:not(:has([data-state="running"])) .on-running,
+#gander-app:not(:has([data-report])) .on-report,
+#gander-app:not(:has([data-state="done"])) .on-done,
+#gander-app:not(:has([data-download])) #gander-download,
+#gander-app:not(:has([data-retry])) #gander-retry,
+#gander-app #gander-state,
+#gander-app #gander-announcement {
+  display: none;
+}
+
+#gander-app .gander-copy {
+  color: var(--g-fg);
+  font-family: var(--g-sans);
+  font-size: 17px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Gradio prefixes each comma-separated selector, including commas inside :is(). */
+#gander-app .gander-copy h1,
+#gander-app .gander-copy h2,
+#gander-app .gander-copy h3,
+#gander-app .gander-copy p,
+#gander-app .gander-copy ul,
+#gander-app .gander-copy blockquote {
+  margin: 0;
+  color: inherit;
+}
+
+#gander-app .gander-copy h1,
+#gander-app #gander-summary h2 {
+  font-size: clamp(40px, 8vw, 60px);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -.045em;
+  text-wrap: balance;
+}
+
+/* Serif italic names a part of the page. */
+#gander-app .gander-copy h2,
+#gander-app .gander-copy h3,
+#gander-app .gander-copy .gander-lead {
+  font-family: var(--g-serif);
+  font-size: 22px;
+  font-style: italic;
+  font-weight: 400;
+  line-height: 1.2;
+}
+
+#gander-app .gander-copy .gander-lead {
+  margin-top: 16px;
+  font-size: 25px;
+}
+
+#gander-app #gander-summary h2 {
+  font-family: var(--g-sans);
+  font-size: clamp(34px, 7vw, 48px);
+  font-style: normal;
+  font-weight: 500;
+  line-height: 1;
+}
+
+#gander-app .gander-copy .gander-meta,
+#gander-app .gander-privacy {
+  color: var(--g-fg-muted);
+  font-size: 16px;
+}
+
+#gander-app .gander-copy a,
+#gander-app .gander-button.secondary {
+  color: inherit;
+  font-weight: 500;
+  text-decoration: underline 2px var(--g-signal);
+  text-underline-offset: 5px;
+}
+
+#gander-app .gander-copy a {
+  margin: 0;
+  padding: 0;
+}
+
+#gander-app .gander-copy h1 {
+  margin-top: 24px;
+}
+
+#gander-app .gander-copy a:hover,
+#gander-app .gander-button.secondary:hover {
+  text-decoration-thickness: 4px;
+}
+
+#gander-app .gander-copy .gander-error {
+  padding-left: 14px;
+  border-left: 6px solid var(--g-signal);
+  font-weight: 500;
+}
+
+#gander-app .gander-copy h2 + .gander-error,
+#gander-app .gander-copy h3 + p:not(.gander-figure) {
+  margin-block: 12px 8px;
+}
+
+#gander-app .gander-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 88px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--g-control-line);
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+
+#gander-app .gander-brand svg {
+  width: 34px;
+  height: 34px;
+}
+
+#gander-app .gander-brand svg circle:last-of-type {
+  fill: var(--g-signal);
+  r: 3px;
+}
+
+/* Filled ink is for the one thing to press. Everything else is an underlined word. */
+#gander-app .gander-button {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  width: auto;
+  min-width: 0;
+  min-height: 44px;
+  padding-inline: 20px;
+  border-radius: 0;
+  font-family: var(--g-sans);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  box-shadow: none;
+}
+
+#gander-app .gander-button.secondary {
+  padding-inline: 0;
+  border: 0;
+  background: none;
+}
+
+#gander-app .gander-button.primary::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  margin-right: 10px;
+  border-radius: 50%;
+  background: var(--g-signal);
+}
+
+#gander-app .gander-actions {
+  flex-wrap: wrap;
+  gap: 12px 24px;
+}
+
+#gander-app button:focus-visible,
+#gander-app a:focus-visible,
+#gander-app summary:focus-visible,
+#gander-app #gander-summary:focus-visible {
+  outline: 3px solid var(--g-fg);
+  outline-offset: 3px;
+  box-shadow: none;
+}
+
+#gander-app .gander-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+/* Progress: one bar. The step names stay for screen readers. */
+#gander-app .gander-tracker {
+  display: flex;
+  margin-block: 18px 14px;
+  border: 1px solid var(--g-control-line);
+}
+
+#gander-app .gander-segment {
+  flex: 1;
+  height: 12px;
+}
+
+#gander-app .gander-segment.done {
+  background: var(--g-fg);
+}
+
+#gander-app .gander-segment.running {
+  background: var(--g-signal);
+}
+
+#gander-app .gander-segment.failed {
+  background: repeating-linear-gradient(135deg, var(--g-fg) 0 2px, transparent 2px 6px);
+}
+
+#gander-app .gander-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 28px 64px;
+  margin-block: 36px 24px;
+}
+
+#gander-app .gander-copy .gander-figure {
+  margin-block: 10px 8px;
+  font-size: 48px;
+  font-weight: 500;
+  font-stretch: 86%;
+  letter-spacing: -.04em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+#gander-app .gander-figure small {
+  font-size: 19px;
+  letter-spacing: -.01em;
+}
+
+#gander-app .gander-score {
+  padding-inline: .14em;
+  background: var(--g-signal);
+  color: var(--g-on-signal);
+}
+
+/* One pattern for all detail: a line that opens. */
+#gander-app .on-report section h2 {
+  margin-block: 28px 8px;
+}
+
+#gander-app .gander-row {
+  border-bottom: 1px solid var(--g-control-line);
+}
+
+#gander-app .gander-copy summary {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  min-height: 44px;
+  padding-block: 11px 10px;
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.02em;
+  cursor: pointer;
+  list-style: none;
+}
+
+#gander-app .gander-copy summary::-webkit-details-marker {
+  display: none;
+}
+
+#gander-app .gander-row summary > :first-child {
+  margin-right: auto;
+}
+
+#gander-app .gander-value {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+#gander-app .gander-copy summary::after {
+  content: "";
+  flex: none;
+  align-self: center;
+  margin-right: 3px;
+  width: 8px;
+  height: 8px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg) translate(-2px, -2px);
+}
+
+#gander-app .gander-copy details[open] > summary::after {
+  transform: rotate(-135deg) translate(-2px, -2px);
+}
+
+#gander-app .gander-copy summary:hover {
+  text-decoration: underline 2px var(--g-signal);
+  text-underline-offset: 6px;
+}
+
+#gander-app .gander-row > div {
+  padding: 2px 32px 24px 0;
+  color: var(--g-fg-muted);
+  font-size: 16px;
+}
+
+#gander-app .gander-row > div > * + * {
+  margin-top: 12px;
+}
+
+#gander-app .gander-copy blockquote {
+  padding: 0;
+  border: 0;
+  color: var(--g-fg);
+  font: italic 400 22px/1.25 var(--g-serif);
+}
+
+#gander-app .gander-copy cite {
+  color: inherit;
+  font-style: normal;
+}
+
+#gander-app .gander-copy ul {
+  padding-left: 20px;
+  list-style: disc outside;
+}
+
+#gander-app .gander-privacy summary {
+  justify-content: flex-start;
+  width: fit-content;
+  color: var(--g-fg-muted);
+  gap: 10px;
+  font-size: 16px;
+  letter-spacing: 0;
+}
+
+/* Gradio 6.14.0 DOM overrides. Keep framework class selectors here. */
+.gradio-container .error,
+.gradio-container .validation-error {
+  border: 0;
+  border-left: 6px solid var(--g-signal);
+  border-radius: 0;
+  box-shadow: none;
+}
+
+#gander-app .html-container {
+  padding: 0;
+}
+
+#gander-app .gander-optional:has(> .html-container > .prose:empty) {
+  display: none;
+}
+
+#gander-file {
+  background: var(--g-raised);
+  border: 1px solid var(--g-control-line);
+  border-radius: 0;
+  overflow: visible;
+}
+
+#gander-file button[aria-label^="Click to upload"] {
+  min-height: 176px;
+  border-radius: 0;
+  padding-inline: 12px;
+}
+
+#gander-file button:focus-visible {
+  outline-offset: -5px;
+}
+
+#gander-file button[aria-label^="Click to upload"] .wrap {
+  min-height: 0;
+  font-size: 0;
+  color: transparent;
+}
+
+#gander-file .or,
+#gander-file .icon-wrap,
+#gander-file .download {
+  display: none;
+}
+
+#gander-file button[aria-label^="Click to upload"] .wrap::before {
+  content: "Choose a CV";
+  padding: 10px 20px 10px 38px;
+  background: radial-gradient(circle at 24px 50%, var(--g-signal) 4px, transparent 4.5px) var(--g-fg);
+  color: var(--g-page);
+  font: 600 16px/24px var(--g-sans);
+}
+
+#gander-file button[aria-label^="Click to upload"]:hover .wrap::before {
+  background-color: var(--g-fg-muted);
+}
+
+#gander-file button[aria-label^="Click to upload"] .wrap::after {
+  content: "or drop it here. PDF or DOCX, up to 10\a0MB.";
+  margin-top: 14px;
+  color: var(--g-fg-muted);
+  font: 400 16px/22px var(--g-sans);
+}
+
+#gander-file .file-preview,
+#gander-file .file {
+  margin: 0;
+  background: transparent;
+}
+
+#gander-file .file {
+  align-items: center;
+  min-height: 56px;
+  font-family: var(--g-sans);
+  font-size: 18px;
+}
+
+#gander-file .icon-button-wrapper {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  top: 50%;
+  height: 44px;
+  transform: translateY(-50%);
+}
+
+#gander-file button[aria-label="Clear"],
+#gander-file button[aria-label="Remove this file"] {
+  min-width: 44px;
+  min-height: 44px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+@media (max-width: 32rem) {
+  .gradio-container main {
+    padding-inline: 16px;
+  }
+}
+/* End Gradio 6.14.0 DOM overrides. */
+
+@media (max-width: 32rem) {
+  #gander-app .gander-brand {
+    min-height: 64px;
+    margin-bottom: 4px;
+  }
+
+  #gander-app .gander-copy .gander-figure {
+    font-size: 40px;
+  }
+
+  #gander-app #gander-analyze {
+    width: 100%;
+  }
+
+  #gander-app .gander-row a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  #gander-app .gander-plan summary {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  #gander-app .gander-plan summary > :first-child {
+    flex: 1 1 0;
+  }
+
+  #gander-app .gander-plan .gander-value {
+    order: 1;
+    flex-basis: 100%;
+    margin: 6px 0 2px;
+    font-size: 16px;
+    font-weight: 400;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #gander-app button,
+  #gander-app a,
+  #gander-app summary {
+    transition: none;
+  }
+}
