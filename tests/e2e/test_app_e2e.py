@@ -504,6 +504,14 @@ def test_worker_exception_restores_ready_state(
     import app
 
     release = Event()
+    completed = Event()
+    session_hash = None
+    send_message = app.demo._queue.send_message
+
+    def observe_completion(event, message):
+        send_message(event, message)
+        if event.session_hash == session_hash and message.msg == "process_completed":
+            completed.set()
 
     async def broken_work(*args) -> AsyncIterator[Report]:
         await _wait(release)
@@ -512,10 +520,16 @@ def test_worker_exception_restores_ready_state(
         yield Report(statuses={stage: "pending" for stage in REPORT_STAGE_NAMES})
 
     monkeypatch.setattr(app, "pipeline_run", broken_work)
+    monkeypatch.setattr(app.demo._queue, "send_message", observe_completion)
     _upload(page, live_app_url, cv_fixture_path)
     analyze = _button(page, "Analyze CV")
     try:
-        analyze.press("Enter")
+        with page.expect_request(
+            lambda request: urlsplit(request.url).path.endswith("/queue/join"),
+            timeout=_STREAM_TIMEOUT,
+        ) as join:
+            analyze.press("Enter")
+        session_hash = join.value.post_data_json["session_hash"]
         expect(_button(page, "Cancel")).to_be_focused()
     finally:
         release.set()
@@ -529,6 +543,8 @@ def test_worker_exception_restores_ready_state(
     expect(page.locator("#gander-file").get_by_label(cv_fixture_path.name)).to_be_visible()
     expect(_button(page, "Cancel")).to_be_hidden()
     expect(_button(page, "Download report")).to_be_hidden()
+    assert completed.wait(3), "the queue should finish the stream after showing the notice"
+    assert not app.demo.pending_diff_streams.get(session_hash)
 
 
 def test_waiting_run_starts_immediately_and_queue_full_restores_ready(

@@ -7,6 +7,7 @@ import contextlib
 import os
 import re
 import tempfile
+import traceback
 from collections.abc import AsyncIterator
 from importlib.resources import files
 from pathlib import Path
@@ -406,7 +407,9 @@ with gr.Blocks(title="Gander · CV analysis", delete_cache=(600, 3000)) as demo:
                     "Something went wrong. Your file is still here, so you can try again."
                 ),
             }
-            raise
+            traceback.print_exc()
+            # Gradio only clears a generator's diff state when it finishes normally.
+            return
 
         if isinstance(last_report.profile, StageFailure):
             error = last_report.profile.user_message
